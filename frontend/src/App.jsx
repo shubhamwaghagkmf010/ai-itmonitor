@@ -279,21 +279,10 @@ export default function App() {
       setMachines(fetchedMachines);
       setWolDevices(fetchedWol);
       
-      if (fetchedMachines.length > 0) {
-        setSelectedMachine((prev) => {
-          if (!prev) return fetchedMachines[0];
-          const exists = fetchedMachines.find(m => m.id === prev.id);
-          return exists || fetchedMachines[0];
-        });
-      }
-
-      if (fetchedWol.length > 0) {
-        setSelectedWolTarget((prev) => {
-          if (!prev) return fetchedWol[0];
-          const exists = fetchedWol.find(w => w.id === prev.id);
-          return exists || fetchedWol[0];
-        });
-      }
+      // Never pick a node on the user's behalf: keep the one they chose (refreshed with the latest status),
+      // or none until they choose.
+      setSelectedMachine((prev) => (prev ? (fetchedMachines.find(m => m.id === prev.id) || null) : null));
+      setSelectedWolTarget((prev) => (prev ? (fetchedWol.find(w => w.id === prev.id) || null) : null));
       
       fetchIncidents(activeToken);
     } catch (err) {
@@ -463,13 +452,26 @@ export default function App() {
     } catch (e) {}
   };
 
+  // A node whose agent has stopped reporting is OFFLINE: its last readings are history, not live data, so none
+  // of it is shown (the same goes for "no node selected").
+  const nodeOffline = !!selectedMachine && selectedMachine.status === 'OFFLINE';
+  const nodeOfflineRef = useRef(false);
+  nodeOfflineRef.current = nodeOffline;
+  useEffect(() => {
+    if (!selectedMachine || nodeOffline) {
+      setMetricsHistory([]); setLiveProcesses([]); setExtendedMetrics(null); setAppMonitor(null);
+      setStorageDrives([]); setHistoryData([]); setDiagnosis(null); setAppAnalysis(null);
+    }
+  }, [selectedMachine?.id, nodeOffline]);
+
   const fetchNodeDetails = async (machineId, activeToken = token) => {
-    if (!activeToken || !machineId) return;
+    if (!activeToken || !machineId || nodeOfflineRef.current) return;
     try {
       const [metricsRes, procsRes] = await Promise.all([
         axios.get(`${API_BASE}/agents/machines/${machineId}/metrics`, { headers: { Authorization: `Bearer ${activeToken}` } }),
         axios.get(`${API_BASE}/agents/machines/${machineId}/processes`, { headers: { Authorization: `Bearer ${activeToken}` } })
       ]);
+      if (nodeOfflineRef.current) return;  // the node went offline while this request was in flight
       const rawMetrics = metricsRes.data || [];
       setMetricsHistory(rawMetrics);
       setLiveProcesses(procsRes.data || []);
@@ -980,6 +982,7 @@ export default function App() {
   useEffect(() => {
     if (token) {
       fetchData();
+      if (selectedMachine) fetchNodeDetails(selectedMachine.id);
       if (activeView === 'ADMIN_CONSOLE') fetchAdminData();
       const interval = setInterval(() => {
         fetchData();
@@ -991,7 +994,7 @@ export default function App() {
   }, [token, selectedMachine?.id, activeView]);
 
   useEffect(() => {
-    if (chartRange !== 'live' && selectedMachine) {
+    if (chartRange !== 'live' && selectedMachine && !nodeOffline) {
       fetchHistory(selectedMachine.id, RANGE_HOURS[chartRange]);
     }
   }, [chartRange, selectedMachine?.id]);
@@ -1121,7 +1124,7 @@ export default function App() {
                 <p className="text-xs text-slate-400 font-medium">Inspecting Target Node</p>
                 <p className="text-lg font-bold text-teal-400 mt-1 truncate">{selectedMachine?.hostname || 'None'}</p>
                 <p className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5">
-                  <UserIcon className="w-3 h-3 text-emerald-400" /> Active User: <span className="text-white font-medium">{selectedMachine?.logged_in_user || 'System'}</span>
+                  <UserIcon className="w-3 h-3 text-emerald-400" /> Active User: <span className="text-white font-medium">{selectedMachine && !nodeOffline ? (selectedMachine.logged_in_user || 'System') : '\u2014'}</span>
                 </p>
               </div>
             </div>
@@ -1209,10 +1212,11 @@ export default function App() {
                       value={selectedWolTarget ? selectedWolTarget.id : ''}
                       onChange={(e) => {
                         const t = wolDevices.find((d) => d.id === parseInt(e.target.value));
-                        if (t) setSelectedWolTarget(t);
+                        setSelectedWolTarget(t || null);
                       }}
                       className="bg-[#131d31] border border-amber-500/40 text-white text-xs rounded-lg px-3 py-2 focus:outline-none focus:border-amber-400 flex-1 font-semibold"
                     >
+                      <option value="">{'\u2014 Select a target PC \u2014'}</option>
                       {filteredWolDevices.map((d) => (
                         <option key={d.id} value={d.id}>
                           {d.hostname} [{d.is_online ? 'ONLINE' : 'OFFLINE'}] — User: {d.logged_in_user} | MAC: {d.mac_address || 'Not Registered'}
@@ -1351,11 +1355,12 @@ export default function App() {
                 <div>
                   <h2 className="text-base font-semibold text-white flex items-center gap-2">
                     <Cpu className={`w-5 h-5 ${isCpuHigh ? 'text-red-400 animate-pulse' : 'text-teal-400'}`} />
-                    Live Telemetry: {selectedMachine ? `${selectedMachine.hostname} (${selectedMachine.os_name})` : 'Awaiting node...'}
+                    Live Telemetry: {selectedMachine ? `${selectedMachine.hostname} (${selectedMachine.os_name})` : 'No node selected'}
+                    {nodeOffline && <span className="ml-2 text-[11px] px-2 py-0.5 rounded bg-red-950 text-red-400 border border-red-800 font-semibold">OFFLINE</span>}
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Real-time multi-resource stream — Active User: <strong className="text-emerald-400">{selectedMachine?.logged_in_user || 'System'}</strong>
-                    {isCpuHigh && <span className="ml-2 text-red-400 font-bold animate-pulse">⚠️ HIGH LOAD ALERT (≥80%)</span>}
+                    Real-time multi-resource stream — Active User: <strong className="text-emerald-400">{selectedMachine && !nodeOffline ? (selectedMachine.logged_in_user || 'System') : '\u2014'}</strong>
+                    {isCpuHigh && !nodeOffline && <span className="ml-2 text-red-400 font-bold animate-pulse">⚠️ HIGH LOAD ALERT (≥80%)</span>}
                   </p>
                 </div>
 
@@ -1367,10 +1372,11 @@ export default function App() {
                     value={selectedMachine ? selectedMachine.id : ''}
                     onChange={(e) => {
                       const m = machines.find((item) => item.id === parseInt(e.target.value));
-                      if (m) setSelectedMachine(m);
+                      setSelectedMachine(m || null);
                     }}
                     className="bg-[#0f172a] border border-[#334155] text-white text-xs rounded-lg px-3 py-2 focus:outline-none focus:border-teal-500 w-full md:w-64"
                   >
+                    <option value="">{'\u2014 Select a node \u2014'}</option>
                     {machines.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.hostname} [{m.status}] — User: {m.logged_in_user || 'System'}
@@ -1473,7 +1479,14 @@ export default function App() {
           )}
 
           {/* 5. Remote Maintenance & Command Console */}
-          {isWidgetAllowed('remoteHub') && selectedMachine && (
+          {nodeOffline && (
+            <div className="bg-red-950/40 border border-red-800 rounded-xl px-5 py-3 text-sm text-red-300">
+              <strong>{selectedMachine.hostname} is OFFLINE</strong> &mdash; its agent is not reporting, so no live data is shown.
+              {selectedMachine.last_heartbeat && <span className="text-red-400/80"> Last seen: {new Date(selectedMachine.last_heartbeat).toLocaleString()}.</span>}
+            </div>
+          )}
+
+          {isWidgetAllowed('remoteHub') && selectedMachine && !nodeOffline && (
             <div className="bg-[#131d31] border border-teal-800/40 rounded-xl p-5 shadow-sm space-y-4">
               <div className="flex justify-between items-center border-b border-[#1e293b] pb-3">
                 <div className="flex items-center gap-2">
