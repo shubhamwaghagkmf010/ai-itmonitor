@@ -567,6 +567,52 @@ def _reboot_system():
         return "FAILED", f"{type(e).__name__}: {e}"
 
 
+_UNINSTALL_REQUESTED = False
+_SYSTEMD_UNIT = "/etc/systemd/system/ai-itmonitor-agent.service"
+
+
+def _windows_install_dir():
+    return os.path.join(os.environ.get("ProgramFiles") or r"C:\Program Files", "AI-ITMonitor")
+
+
+def _uninstall_agent():
+    """The server removed this PC from the dashboard: take the agent off the machine. Only what the installer
+    created is touched (the auto-start task and Program Files\\AI-ITMonitor on Windows, the systemd unit on
+    Linux); a copy run from anywhere else is just stopped. The clean-up runs in a detached helper a few seconds
+    from now so that this agent can still report the result first."""
+    global _UNINSTALL_REQUESTED
+    notes = []
+    try:
+        if platform.system() == "Windows":
+            install = _windows_install_dir()
+            if os.path.abspath(__file__).lower().startswith(install.lower() + os.sep):
+                script = ("Start-Sleep -Seconds 6; "
+                          "schtasks /delete /tn AIITMonitorAgent /f | Out-Null; "
+                          "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*\\AI-ITMonitor\\*' -and $_.ProcessId -ne $PID } "
+                          "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; "
+                          "Start-Sleep -Seconds 2; "
+                          "Remove-Item -LiteralPath '" + install.replace("'", "''") + "' -Recurse -Force -ErrorAction SilentlyContinue")
+                subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script],
+                                 creationflags=0x00000008 | 0x00000200, close_fds=True)
+                notes.append("auto-start task and install folder will be removed")
+            else:
+                notes.append("not the installed copy; stopped without deleting files")
+        elif os.path.exists(_SYSTEMD_UNIT):
+            subprocess.Popen(["/bin/sh", "-c", "sleep 3; systemctl disable ai-itmonitor-agent; rm -f " + _SYSTEMD_UNIT +
+                              "; systemctl daemon-reload; systemctl stop ai-itmonitor-agent"], start_new_session=True)
+            notes.append("systemd service will be disabled and removed")
+        else:
+            notes.append("not running as a service; stopped")
+        try:
+            os.remove(CONFIG_FILE)  # holds the agent's token
+        except OSError:
+            pass
+        _UNINSTALL_REQUESTED = True
+        return "COMPLETED", "Agent is uninstalling itself: " + "; ".join(notes)
+    except Exception as e:
+        return "FAILED", f"{type(e).__name__}: {e}"
+
+
 def _command_is_authentic(agent_id, command):
     """With a shared key configured, only commands the server signed for THIS agent are run. The
     response that carries them may have crossed plain HTTP, where anyone on the path could
@@ -595,6 +641,8 @@ def handle_commands(client, agent_id, commands):
             status, output = _reboot_system()
         elif ctype == "DIAGNOSE_SYSTEM":
             status, output = _diagnose_system()
+        elif ctype == "UNINSTALL_AGENT":
+            status, output = _uninstall_agent()
         elif ctype == "UPDATE_AGENT":
             status, output = _handle_update_command(client, agent_id, cid)
         elif ctype in ("SERVICE_START", "SERVICE_STOP", "SERVICE_RESTART", "SERVICE_STATUS"):
@@ -653,6 +701,9 @@ def run_agent():
                 pending = data.get("pending_commands", [])
                 if pending:
                     handle_commands(client, agent_id, pending)
+                    if _UNINSTALL_REQUESTED:
+                        print("[*] This PC was removed from the dashboard; the agent is uninstalling and stops now.")
+                        sys.exit(0)
                 _maybe_update(data.get("latest_agent_version"))
                 _migrate_to_https(client, agent_id, config, data.get("https_hint"), data.get("https_hint_sig"))
                 

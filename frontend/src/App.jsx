@@ -402,13 +402,25 @@ export default function App() {
 
   const authHdr = () => ({ headers: { Authorization: `Bearer ${token}` } });
 
-  const deleteMachine = async (m) => {
-    if (!window.confirm(`Remove node "${m.hostname}" (${m.agent_id}) and all of its telemetry?\n\nIf an agent is still running on that host, it will re-appear on its next check-in.`)) return;
+  const deleteMachine = async (m, force = false) => {
+    const msg = force
+      ? `Force-remove "${m.hostname}" from the dashboard now?\n\nIts agent has not confirmed the uninstall. If the agent is still installed on that PC it will re-appear the next time it connects.`
+      : `Remove node "${m.hostname}" (${m.agent_id})?\n\nThe agent on that PC will uninstall itself \u2014 right away if it is online, otherwise the next time it connects. The node disappears from the dashboard once the agent confirms.`;
+    if (!window.confirm(msg)) return;
     try {
-      await axios.delete(`${API_BASE}/agents/machines/${m.id}`, authHdr());
-      setMachines((prev) => prev.filter((x) => x.id !== m.id));
-      setSelectedMachine((prev) => (prev && prev.id === m.id ? null : prev));
-      showToast(`[-] Node removed: ${m.hostname}`);
+      const res = await axios.delete(`${API_BASE}/agents/machines/${m.id}?uninstall=${force ? 'false' : 'true'}`, authHdr());
+      if (res.data && res.data.status === 'uninstall_requested') {
+        setMachines((prev) => prev.map((x) => (x.id === m.id ? { ...x, removal_pending: true } : x)));
+        showToast(res.data.online
+          ? `[-] Uninstall sent to ${m.hostname}; it disappears once the agent confirms`
+          : `[-] ${m.hostname} is offline; its agent will uninstall when it next connects`);
+      } else {
+        setMachines((prev) => prev.filter((x) => x.id !== m.id));
+        setSelectedMachine((prev) => (prev && prev.id === m.id ? null : prev));
+        showToast(res.data && res.data.agent_uninstall === 'unsupported'
+          ? `[-] Node removed: ${m.hostname} (its agent is too old to uninstall itself and may re-appear)`
+          : `[-] Node removed: ${m.hostname}`);
+      }
       fetchData();
     } catch (e) {
       showToast(`[!] Could not remove node: ${e.response?.data?.detail || e.message}`);
@@ -2010,6 +2022,9 @@ export default function App() {
                             }`}>
                               {m.status}
                             </span>
+                            {m.removal_pending && (
+                              <span className="ml-2 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-950 text-amber-400 border border-amber-800">Removal pending</span>
+                            )}
                           </td>
                           <td className="px-6 py-3.5 text-right">
                             <button
@@ -2025,11 +2040,11 @@ export default function App() {
                             </button>
                                                       {hasPerm('agents.manage') && (
                               <button
-                                onClick={() => deleteMachine(m)}
-                                title="Remove this node (duplicate / decommissioned)"
+                                onClick={() => deleteMachine(m, !!m.removal_pending)}
+                                title={m.removal_pending ? 'Remove from the dashboard now, without waiting for the agent' : 'Remove this node and uninstall its agent'}
                                 className="ml-2 text-xs px-3 py-1.5 rounded-lg border font-semibold transition bg-red-950 text-red-400 border-red-800 hover:bg-red-900"
                               >
-                                Delete
+                                {m.removal_pending ? 'Force remove' : 'Remove'}
                               </button>
                             )}
                           </td>

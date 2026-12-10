@@ -12,7 +12,9 @@ TOKEN_PREFIX = "agt_"
 # A command that was not picked up (or not answered) in time is dropped, so a "reboot" queued
 # while a machine was off cannot run hours later when it boots.
 COMMAND_TTL = timedelta(minutes=5)
-COMMAND_TTL_BY_TYPE = {"UPDATE_AGENT": timedelta(minutes=15)}
+COMMAND_TTL_BY_TYPE = {"UPDATE_AGENT": timedelta(minutes=15),
+                       # a powered-off PC picks the uninstall up whenever it next connects
+                       "UNINSTALL_AGENT": timedelta(days=30)}
 # Time an agent gets to report back after the command was handed to it.
 RESULT_GRACE = timedelta(minutes=10)
 
@@ -30,6 +32,18 @@ REPORTABLE_STATUSES = {"COMPLETED", "FAILED"}
 SERVICE_COMMANDS = {"SERVICE_START", "SERVICE_STOP", "SERVICE_RESTART", "SERVICE_STATUS"}
 # What an operator may queue through /remote-action. UPDATE_AGENT is only queued by push-update.
 REMOTE_ACTIONS = {"EXECUTE_SHELL", "KILL_PROCESS", "REBOOT_SYSTEM", "DIAGNOSE_SYSTEM"} | SERVICE_COMMANDS
+
+# Removing a node from the dashboard also uninstalls its agent. Only agents that know this command (a plain
+# x.y.z version from the release that introduced it onwards) are asked; older ones would answer "unknown command".
+UNINSTALL_AGENT = "UNINSTALL_AGENT"
+UNINSTALL_MIN_VERSION = (1, 2, 2)
+_PLAIN_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def agent_can_uninstall(version) -> bool:
+    m = _PLAIN_VERSION.match((version or "").strip())
+    return bool(m) and tuple(int(x) for x in m.groups()) >= UNINSTALL_MIN_VERSION
+
 
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9_.@:\- ]{1,128}$")
 

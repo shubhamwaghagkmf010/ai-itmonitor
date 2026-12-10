@@ -21,7 +21,7 @@ from backend.app.core.netutil import client_ip
 from backend.app.services.agent_commands import (
     CommandRejected, FINAL_STATUSES, MAX_OUTPUT_LENGTH, REENROLL_AFTER, REPORTABLE_STATUSES,
     effective_expiry, expire_stale_commands, expiry_for, hash_agent_token, new_agent_token, token_matches,
-    validate_pid, validate_remote_action,
+    validate_pid, validate_remote_action, UNINSTALL_AGENT, agent_can_uninstall,
 )
 from backend.app.services import agent_signing
 from backend.app.services.anomaly import classify_status
@@ -140,6 +140,14 @@ class CommandResultPayload(BaseModel):
     status: str = Field(max_length=20)
     output: Optional[str] = Field(default=None, max_length=1_000_000)
 
+def _norm_mac(mac):
+    """AA:BB:CC:DD:EE:FF, or None when the text is not a usable hardware address."""
+    digits = re.sub(r"[^0-9A-Fa-f]", "", mac or "").upper()
+    if len(digits) != 12 or digits == "0" * 12:
+        return None
+    return ":".join(digits[i:i + 2] for i in range(0, 12, 2))
+
+
 @router.post("/register", dependencies=[Depends(limit_body(64 * 1024))])
 def register_agent(payload: RegisterAgentPayload, db: Session = Depends(get_db), _agent: bool = Depends(verify_agent_key),
                    tokens=Depends(_token_headers)):
@@ -152,6 +160,15 @@ def register_agent(payload: RegisterAgentPayload, db: Session = Depends(get_db),
     else:
         agent_id = f"AGENT-{payload.hostname.upper()}-{abs(hash(payload.hostname)) % 10000:04d}"
         machine = db.query(Machine).filter(Machine.hostname == payload.hostname).first()
+
+    if not machine:
+        # A PC is identified by its network adapter. A reinstall, a renamed host or an agent that builds its
+        # identity differently must not add a second entry for the same hardware address.
+        mac = _norm_mac(payload.mac_address)
+        if mac:
+            machine = db.query(Machine).filter(
+                func.replace(func.upper(Machine.mac_address), "-", ":") == mac
+            ).order_by(Machine.last_heartbeat.desc(), Machine.id.desc()).first()
 
     if settings.REQUIRE_AGENT_TOKEN and not supports_token:
         raise HTTPException(status_code=401, detail="This server requires agents to use a per-agent token; update the agent")
@@ -181,6 +198,7 @@ def register_agent(payload: RegisterAgentPayload, db: Session = Depends(get_db),
         )
         db.add(machine)
     else:
+        machine.hostname = payload.hostname
         machine.ip_address = payload.ip_address
         if payload.mac_address:
             machine.mac_address = payload.mac_address
@@ -325,10 +343,15 @@ def ingest_metrics(payload: IngestMetricsPayload, db: Session = Depends(get_db),
 @router.get("/machines")
 def get_machines(db: Session = Depends(get_db), current_user: User = Depends(require_permission("telemetry.view"))):
     machines = db.query(Machine).all()
+    removing = {mid for (mid,) in db.query(AgentCommand.machine_id).filter(
+        AgentCommand.command_type == UNINSTALL_AGENT, AgentCommand.status.in_(("PENDING", "DISPATCHED"))).all()}
     results = []
     now = datetime.now(timezone.utc)
     for m in machines:
-        is_alive = bool(m.last_heartbeat and (now - m.last_heartbeat).total_seconds() < 20)
+        beat = m.last_heartbeat
+        if beat is not None and beat.tzinfo is None:
+            beat = beat.replace(tzinfo=timezone.utc)
+        is_alive = bool(beat and (now - beat).total_seconds() < 20)
         curr_status = m.status.value if is_alive else "OFFLINE"
         results.append({
             "id": m.id,
@@ -341,6 +364,7 @@ def get_machines(db: Session = Depends(get_db), current_user: User = Depends(req
             "architecture": m.architecture,
             "agent_version": m.agent_version,
             "status": curr_status,
+            "removal_pending": m.id in removing,
             "last_heartbeat": m.last_heartbeat.isoformat() if m.last_heartbeat else None
         })
     return results
@@ -899,6 +923,12 @@ def receive_command_result(payload: CommandResultPayload, request: Request, db: 
     db.commit()
     _audit(db, request, f"agent:{machine.agent_id}", "remote_action.result", _label(machine), payload.status,
            {"command_id": cmd.id, "command_type": cmd.command_type, "requested_by": cmd.requested_by})
+    if cmd.command_type == UNINSTALL_AGENT and payload.status == "COMPLETED":
+        label, aid = _label(machine), machine.agent_id
+        db.delete(machine)
+        db.commit()
+        _audit(db, request, f"agent:{aid}", "machine.delete", label, "SUCCESS", {"agent_id": aid, "reason": "agent uninstalled itself"})
+        return {"status": "acknowledged", "removed": True}
     response = {"status": "acknowledged"}
     if issued:
         response["agent_token"] = issued
@@ -1084,21 +1114,41 @@ def set_machine_mac(machine_id: int, payload: SetMacPayload, request: Request, d
 
 
 @router.delete("/machines/{machine_id}")
-def delete_machine(machine_id: int, request: Request, db: Session = Depends(get_db),
+def delete_machine(machine_id: int, request: Request, uninstall: bool = Query(True), db: Session = Depends(get_db),
                    current_user: User = Depends(require_permission("agents.manage"))):
-    """Remove a monitored node and all of its telemetry, incidents and commands.
-    Used to clean up duplicate or decommissioned machines. Child rows are removed
-    via ON DELETE CASCADE. If an agent is still running on that host it will
-    re-register as a node again on its next check-in."""
+    """Remove a monitored node.
+
+    By default the agent on that PC is told to uninstall itself (right away if it is online, otherwise when it
+    next connects) and the node is deleted when the agent confirms, so it does not simply register again.
+    Agents too old to know the command, and uninstall=false ("force remove"), delete the node immediately; an
+    agent that is still installed then re-registers on its next check-in. Child rows go with the machine
+    through ON DELETE CASCADE."""
     machine = db.query(Machine).filter(Machine.id == machine_id).first()
     if not machine:
         raise HTTPException(status_code=404, detail="Machine not found")
     hostname = machine.hostname
     label, agent_id = _label(machine), machine.agent_id
+    now = datetime.now(timezone.utc)
+    if uninstall and agent_can_uninstall(machine.agent_version):
+        expire_stale_commands(db, machine.id, now)
+        waiting = db.query(AgentCommand).filter(
+            AgentCommand.machine_id == machine.id, AgentCommand.command_type == UNINSTALL_AGENT,
+            AgentCommand.status.in_(("PENDING", "DISPATCHED"))).first()
+        if not waiting:
+            db.add(AgentCommand(machine_id=machine.id, command_type=UNINSTALL_AGENT, payload_json={}, status="PENDING",
+                                expires_at=expiry_for(UNINSTALL_AGENT, now), requested_by=current_user.email))
+        db.commit()
+        last = machine.last_heartbeat
+        if last is not None and last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        online = bool(last and (now - last).total_seconds() < 30)
+        _audit(db, request, current_user.email, "machine.uninstall_requested", label, "QUEUED", {"agent_id": agent_id, "online": online})
+        return {"status": "uninstall_requested", "machine_id": machine_id, "hostname": hostname, "online": online}
     db.delete(machine)
     db.commit()
-    _audit(db, request, current_user.email, "machine.delete", label, "SUCCESS", {"agent_id": agent_id})
-    return {"status": "deleted", "machine_id": machine_id, "hostname": hostname}
+    _audit(db, request, current_user.email, "machine.delete", label, "SUCCESS", {"agent_id": agent_id, "uninstall": "unsupported" if uninstall else "skipped"})
+    return {"status": "deleted", "machine_id": machine_id, "hostname": hostname,
+            "agent_uninstall": "unsupported" if uninstall else "skipped"}
 
 def download_access(request: Request, db: Session = Depends(get_db),
                     x_agent_key: Optional[str] = Header(default=None, alias="X-Agent-Key"),

@@ -520,3 +520,122 @@ def test_every_heartbeat_records_the_network_counters(client, db):
     row = db.query(NetworkMetric).one()
     assert (row.machine_id, row.bytes_sent, row.bytes_recv, row.packets_sent, row.packets_recv) == (
         machine_id(db, data["agent_id"]), 1234.0, 5678.0, 12, 34)
+import os
+
+
+# --- one entry per PC, and removing a PC uninstalls its agent -----------------------------------
+
+
+def register(client, hostname, uid, mac, version="1.2.2", headers=SUPPORT):
+    r = client.post(f"{BASE}/register", json={"hostname": hostname, "os_name": "Windows", "machine_uid": uid, "mac_address": mac,
+                                              "agent_version": version}, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_the_same_hardware_address_is_one_node_even_under_another_name_or_identity(client, db):
+    first = register(client, "PC-D079", "70-5a-0f-4c-47-d5", "70:5A:0F:4C:47:D5", headers={})
+    again = register(client, "PC-D0791", "aabbccddeeff", "70-5a-0f-4c-47-d5", headers={})  # legacy agent, no token
+    assert again["agent_id"] == first["agent_id"]
+    assert db.query(Machine).count() == 1
+    assert db.query(Machine).one().hostname == "PC-D0791"  # the machine keeps the name it reports now
+
+
+def test_different_hardware_addresses_stay_separate_nodes(client, db):
+    register(client, "PC-A", "aaaaaaaaaaaa", "AA:AA:AA:AA:AA:AA")
+    register(client, "PC-B", "bbbbbbbbbbbb", "BB:BB:BB:BB:BB:BB")
+    assert db.query(Machine).count() == 2
+
+
+def test_an_unusable_hardware_address_does_not_merge_machines(client, db):
+    register(client, "PC-A", "aaaaaaaaaaaa", "00:00:00:00:00:00")
+    register(client, "PC-B", "bbbbbbbbbbbb", "00:00:00:00:00:00")
+    assert db.query(Machine).count() == 2
+
+
+def test_removing_a_node_asks_its_agent_to_uninstall_and_the_node_goes_when_it_confirms(client, db):
+    admin = make_user(db, "admin@example.com")
+    data = register(client, "PC1", "aabbccddeeff", "AA:BB:CC:DD:EE:FF")
+    mid = machine_id(db, data["agent_id"])
+    r = client.delete(f"{BASE}/machines/{mid}", headers=admin)
+    assert r.status_code == 200 and r.json()["status"] == "uninstall_requested"
+    assert db.query(Machine).count() == 1  # still listed until the agent confirms
+    listed = client.get(f"{BASE}/machines", headers=admin).json()
+    assert listed[0]["removal_pending"] is True
+
+    # asking again does not queue a second command
+    client.delete(f"{BASE}/machines/{mid}", headers=admin)
+    db.expire_all()
+    assert db.query(AgentCommand).filter(AgentCommand.command_type == "UNINSTALL_AGENT").count() == 1
+
+    hb = metrics(client, data["agent_id"], token=data["agent_token"])
+    cmds = hb.json()["pending_commands"]
+    assert [c["type"] for c in cmds] == ["UNINSTALL_AGENT"]
+    done = client.post(f"{BASE}/command-result", json={"agent_id": data["agent_id"], "command_id": cmds[0]["command_id"],
+                                                       "status": "COMPLETED", "output": "ok"}, headers={"X-Agent-Token": data["agent_token"]})
+    assert done.status_code == 200 and done.json().get("removed") is True
+    db.expire_all()
+    assert db.query(Machine).count() == 0
+    assert ("machine.delete", "SUCCESS", f"agent:{data['agent_id']}") in audit_actions(db)
+
+
+def test_a_failed_uninstall_keeps_the_node_so_it_can_be_force_removed(client, db):
+    admin = make_user(db, "admin@example.com")
+    data = register(client, "PC1", "aabbccddeeff", "AA:BB:CC:DD:EE:FF")
+    mid = machine_id(db, data["agent_id"])
+    client.delete(f"{BASE}/machines/{mid}", headers=admin)
+    cmd = metrics(client, data["agent_id"], token=data["agent_token"]).json()["pending_commands"][0]
+    client.post(f"{BASE}/command-result", json={"agent_id": data["agent_id"], "command_id": cmd["command_id"], "status": "FAILED", "output": "x"},
+                headers={"X-Agent-Token": data["agent_token"]})
+    assert db.query(Machine).count() == 1
+    forced = client.delete(f"{BASE}/machines/{mid}?uninstall=false", headers=admin)
+    assert forced.json()["status"] == "deleted" and forced.json()["agent_uninstall"] == "skipped"
+    db.expire_all()
+    assert db.query(Machine).count() == 0
+
+
+def test_an_agent_too_old_to_uninstall_is_deleted_at_once(client, db):
+    admin = make_user(db, "admin@example.com")
+    for version in ("1.1.0", "6.0.0-production-wol"):
+        data = register(client, "PC-" + version[:3], version.replace(".", "")[:12].ljust(12, "0"), "AA:BB:CC:DD:EE:" + ("01" if version == "1.1.0" else "02"), version=version)
+        mid = machine_id(db, data["agent_id"])
+        r = client.delete(f"{BASE}/machines/{mid}", headers=admin)
+        assert r.json()["status"] == "deleted" and r.json()["agent_uninstall"] == "unsupported"
+    db.expire_all()
+    assert db.query(Machine).count() == 0
+
+
+def test_only_current_plain_versions_count_as_able_to_uninstall():
+    from backend.app.services.agent_commands import agent_can_uninstall
+    assert agent_can_uninstall("1.2.2") and agent_can_uninstall("1.10.0") and agent_can_uninstall("2.0.0")
+    assert not agent_can_uninstall("1.2.1") and not agent_can_uninstall("1.1.0")
+    assert not agent_can_uninstall("6.0.0-production-wol") and not agent_can_uninstall(None) and not agent_can_uninstall("")
+
+
+def test_the_agent_only_removes_what_the_installer_created(monkeypatch, tmp_path):
+    import agent.main as am
+    calls = []
+    monkeypatch.setattr(am.subprocess, "Popen", lambda *a, **k: calls.append(a[0]))
+    monkeypatch.setattr(am, "CONFIG_FILE", str(tmp_path / "agent_config.json"))
+    (tmp_path / "agent_config.json").write_text("{}")
+
+    monkeypatch.setattr(am.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(am.os.path, "exists", lambda p: p == am._SYSTEMD_UNIT)
+    am._UNINSTALL_REQUESTED = False
+    assert am._uninstall_agent()[0] == "COMPLETED" and am._UNINSTALL_REQUESTED
+    assert "rm -f /etc/systemd/system/ai-itmonitor-agent.service" in calls[-1][-1]
+    assert not (tmp_path / "agent_config.json").exists()  # the token is gone
+
+    # a Windows copy that is not in Program Files is stopped, never deleted
+    calls.clear(); am._UNINSTALL_REQUESTED = False
+    monkeypatch.setattr(am.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(am, "_windows_install_dir", lambda: str(tmp_path / "Program Files" / "AI-ITMonitor"))
+    assert am._uninstall_agent()[0] == "COMPLETED" and calls == []
+
+    # the installed copy removes the task and its own folder only
+    install = str(tmp_path / "Program Files" / "AI-ITMonitor")
+    monkeypatch.setattr(am, "__file__", install + os.sep + "agent" + os.sep + "main.py")
+    am._UNINSTALL_REQUESTED = False
+    assert am._uninstall_agent()[0] == "COMPLETED"
+    script = calls[-1][-1]
+    assert "schtasks /delete /tn AIITMonitorAgent" in script and f"Remove-Item -LiteralPath '{install}'" in script
