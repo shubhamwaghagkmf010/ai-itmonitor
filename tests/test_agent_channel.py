@@ -488,3 +488,35 @@ def test_the_migration_gives_agents_manage_to_users_who_could_manage_wol():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.down_revision == "a8b9c0d1e2f3"
+
+
+# --- telemetry contract between the agent and the server ----------------------------------------
+
+
+def test_the_agent_never_sends_more_processes_than_the_server_accepts(monkeypatch):
+    """A busy host used to produce a list longer than the limit the server enforces, and the server refuses
+    the whole heartbeat in that case. The agent must stay inside the limit."""
+    from types import SimpleNamespace
+    from agent.collectors import metrics as agent_metrics
+
+    fake = [SimpleNamespace(info={"pid": i + 1, "name": f"p{i}", "cpu_percent": float(i % 7), "memory_percent": 0.1, "status": "running"})
+            for i in range(agent_metrics.MAX_PROCESSES + 50)]
+    monkeypatch.setattr(agent_metrics.psutil, "process_iter", lambda attrs=None: iter(fake))
+    sample = agent_metrics.collect_metrics()
+    assert len(sample["top_processes"]) == agent_metrics.MAX_PROCESSES
+    body = {k: sample[k] for k in ("cpu_percent", "ram_percent", "ram_used_gb", "ram_total_gb", "disk_percent",
+                                   "disk_used_gb", "disk_total_gb", "top_processes")}
+    agents.IngestMetricsPayload(agent_id="x", **body)  # raises if the server would refuse it
+
+
+def test_every_heartbeat_records_the_network_counters(client, db):
+    from backend.app.models.entities import NetworkMetric
+    data = enrol(client)
+    body = {"agent_id": data["agent_id"], "cpu_percent": 1, "ram_percent": 1, "ram_used_gb": 1, "ram_total_gb": 2,
+            "disk_percent": 1, "disk_used_gb": 1, "disk_total_gb": 2,
+            "bytes_sent": 1234.0, "bytes_recv": 5678.0, "packets_sent": 12, "packets_recv": 34}
+    r = client.post(f"{BASE}/metrics", json=body, headers={"X-Agent-Token": data["agent_token"]})
+    assert r.status_code == 200, r.text
+    row = db.query(NetworkMetric).one()
+    assert (row.machine_id, row.bytes_sent, row.bytes_recv, row.packets_sent, row.packets_recv) == (
+        machine_id(db, data["agent_id"]), 1234.0, 5678.0, 12, 34)

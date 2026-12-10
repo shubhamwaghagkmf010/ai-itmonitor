@@ -12,7 +12,7 @@ from sqlalchemy import func
 from pydantic import BaseModel, Field
 from backend.app.core.database import get_db
 from backend.app.models.entities import (
-    Machine, MachineMetric, ProcessSnapshot, AgentCommand, MachineStatus, Incident, IncidentSeverity, IncidentStatus, User, ExtendedMetric, MachineInventory
+    Machine, MachineMetric, ProcessSnapshot, AgentCommand, MachineStatus, Incident, IncidentSeverity, IncidentStatus, User, ExtendedMetric, MachineInventory, NetworkMetric
 )
 from backend.app.api.deps import get_current_user, require_permission, record_audit_event
 from backend.app.core.config import settings
@@ -257,6 +257,14 @@ def ingest_metrics(payload: IngestMetricsPayload, db: Session = Depends(get_db),
         timestamp=now
     )
     db.add(metric)
+    db.add(NetworkMetric(
+        machine_id=machine.id,
+        bytes_sent=payload.bytes_sent,
+        bytes_recv=payload.bytes_recv,
+        packets_sent=payload.packets_sent,
+        packets_recv=payload.packets_recv,
+        timestamp=now,
+    ))
     db.flush()  # gives the sample its id; everything below is committed in one go at the end
 
     _store_extended(db, machine.id, payload, now)

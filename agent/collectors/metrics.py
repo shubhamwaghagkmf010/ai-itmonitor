@@ -95,6 +95,10 @@ def get_mac_address():
         return None
 
 
+# Must not exceed the limit on IngestMetricsPayload.top_processes in backend/app/api/endpoints/agents.py
+# (tests/test_agent_channel.py checks that the two agree).
+MAX_PROCESSES = 200
+
 _SKIP_FS = {"squashfs", "tmpfs", "devtmpfs", "overlay", "aufs", "proc",
             "sysfs", "cgroup", "cgroup2", "autofs"}
 
@@ -195,9 +199,10 @@ def collect_metrics() -> Dict[str, Any]:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
-    # Sort and pick top 5 resource consumers
+    # Busiest first, capped at what the server accepts (it refuses a longer list outright, which would
+    # lose the whole heartbeat on a busy host).
     top_processes.sort(key=lambda x: (x['cpu_percent'], x['memory_percent']), reverse=True)
-    top_processes = top_processes[:300]
+    top_processes = top_processes[:MAX_PROCESSES]
 
     return {
         "cpu_percent": cpu_percent,
