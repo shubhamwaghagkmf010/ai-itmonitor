@@ -106,6 +106,7 @@ export default function App() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [showPwModal, setShowPwModal] = useState(false);
   
   const [machines, setMachines] = useState([]);
   const [wolDevices, setWolDevices] = useState([]);
@@ -256,7 +257,7 @@ export default function App() {
     const u = { ...(currentUser || {}), must_change_password: false };
     setCurrentUser(u);
     try { localStorage.setItem('user_profile', JSON.stringify(u)); } catch (e) {}
-    showToast('Password updated. Welcome!');
+    showToast('Password updated. Other sessions were signed out.');
   };
 
   const handleLogout = () => {
@@ -1108,11 +1109,18 @@ export default function App() {
           <span className="text-slate-400 flex items-center gap-2 text-xs">
             <ShieldCheck className="w-4 h-4 text-emerald-400" /> {currentUser?.full_name || currentUser?.email} [{currentUser?.role}]
           </span>
+          <button onClick={() => setShowPwModal(true)} className="text-xs bg-[#1f2937] hover:bg-teal-900/50 text-slate-300 px-3 py-1.5 rounded transition border border-[#374151]">
+            Change password
+          </button>
           <button onClick={handleLogout} className="text-xs bg-[#1f2937] hover:bg-red-900/50 text-slate-300 px-3 py-1.5 rounded transition border border-[#374151]">
             Logout
           </button>
         </div>
       </header>
+
+      {showPwModal && (
+        <ForcedPasswordChange token={token} onCancel={() => setShowPwModal(false)} onDone={(t) => { handlePasswordChanged(t); setShowPwModal(false); }} />
+      )}
 
       {/* VIEW 1: MONITORING DASHBOARD */}
       {activeView === 'MONITORING' && (
@@ -2901,7 +2909,7 @@ export default function App() {
 }
 
 
-function ForcedPasswordChange({ token, onDone }) {
+function ForcedPasswordChange({ token, onDone, onCancel }) {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -2919,16 +2927,17 @@ function ForcedPasswordChange({ token, onDone }) {
     finally { setBusy(false); }
   };
   return (
-    <div className="min-h-screen bg-[#0b0f19] flex items-center justify-center p-4">
+    <div className={onCancel ? "fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" : "min-h-screen bg-[#0b0f19] flex items-center justify-center p-4"}>
       <div className="bg-[#1e293b] border border-[#334155] rounded-2xl p-8 max-w-md w-full shadow-2xl">
-        <h1 className="text-xl font-bold text-white mb-2">Set a new password</h1>
-        <p className="text-xs text-slate-400 mb-6">For security, you must change your password before continuing.</p>
+        <h1 className="text-xl font-bold text-white mb-2">{onCancel ? 'Change password' : 'Set a new password'}</h1>
+        <p className="text-xs text-slate-400 mb-6">{onCancel ? 'Minimum 10 characters. Your other signed-in sessions will be logged out.' : 'For security, you must change your password before continuing.'}</p>
         {err && <div className="p-3 mb-4 bg-red-950/60 border border-red-500/50 text-red-300 rounded text-xs">{err}</div>}
         <form onSubmit={submit} className="space-y-4">
           <input type="password" required placeholder="Current password" value={current} onChange={(e)=>setCurrent(e.target.value)} className="w-full bg-[#0f172a] border border-[#334155] rounded px-3 py-2 text-white text-sm" />
           <input type="password" required placeholder="New password" value={next} onChange={(e)=>setNext(e.target.value)} className="w-full bg-[#0f172a] border border-[#334155] rounded px-3 py-2 text-white text-sm" />
           <input type="password" required placeholder="Confirm new password" value={confirm} onChange={(e)=>setConfirm(e.target.value)} className="w-full bg-[#0f172a] border border-[#334155] rounded px-3 py-2 text-white text-sm" />
           <button type="submit" disabled={busy} className="w-full bg-teal-600 hover:bg-teal-500 text-white font-semibold py-2.5 rounded-lg text-sm disabled:opacity-50">{busy ? 'Updating...' : 'Update password'}</button>
+          {onCancel && <button type="button" onClick={onCancel} className="w-full text-slate-400 hover:text-white text-xs py-1">Cancel</button>}
         </form>
       </div>
     </div>
