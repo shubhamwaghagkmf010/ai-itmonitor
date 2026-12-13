@@ -41,6 +41,8 @@ def purge_old_data(session_factory=None):
         deleted[AgentCommand.__tablename__] = _delete_in_batches(
             db, AgentCommand,
             (AgentCommand.created_at < cutoff) & AgentCommand.status.notin_(("PENDING", "DISPATCHED")))
+        from backend.app.services.sessions import purge_old as purge_old_sessions
+        deleted["user_sessions"] = purge_old_sessions(db)
     finally:
         db.close()
     return {"cutoff": cutoff.isoformat(), "retention_days": days, "deleted": deleted}

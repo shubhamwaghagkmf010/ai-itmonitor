@@ -48,6 +48,7 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         if email is None:
             raise credentials_exception
         token_version = int(payload.get("tv", 0))  # tokens issued before versions existed count as 0
+        sid = payload.get("sid")
     except (jwt.PyJWTError, ValueError, TypeError):
         raise credentials_exception
 
@@ -58,6 +59,11 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise credentials_exception  # revoked: the password changed, the account was disabled, or logged out everywhere
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inactive user account")
+    if sid:
+        from backend.app.services.sessions import check_session
+        if check_session(db, user, str(sid)) is not None:
+            raise credentials_exception  # this one session was ended (logged out, revoked, expired or idle)
+        user.current_session_id = str(sid)
     # Not checked here: locked_until throttles *logging in*. Enforcing it on live sessions would let anyone
     # who types five wrong passwords for an administrator throw that administrator out.
 

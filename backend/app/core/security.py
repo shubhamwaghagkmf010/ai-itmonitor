@@ -65,7 +65,7 @@ def get_password_hash(password: str) -> str:
 
 
 def create_access_token(subject: Union[str, Any], expires_delta: Optional[timedelta] = None,
-                        token_version: int = 0) -> str:
+                        token_version: int = 0, session_id: Optional[str] = None) -> str:
     """Generates an encoded JWT access token with expiration. `tv` is the user's token version at the
     time of issue; raising the version on the user (password change, disable, "log out everywhere")
     makes every older token fail."""
@@ -80,5 +80,7 @@ def create_access_token(subject: Union[str, Any], expires_delta: Optional[timede
         "sub": str(subject),
         "tv": int(token_version or 0),
     }
+    if session_id:
+        payload["sid"] = session_id  # names the session row, so this one token can be revoked on its own
     encoded_jwt = jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt

@@ -12,6 +12,7 @@ from backend.app.core.security import (
 from pydantic import BaseModel, Field
 from backend.app.models.entities import User, AuditLog, DEFAULT_PERMISSIONS, DEFAULT_WIDGETS
 from backend.app.api.deps import get_current_user
+from backend.app.services import sessions as session_service
 
 router = APIRouter()
 
@@ -124,7 +125,7 @@ def login(request: Request, db: Session = Depends(get_db), form_data: OAuth2Pass
     user.last_login = now
     db.commit()
 
-    token = create_access_token(user.email, token_version=user.token_version or 0)
+    token = session_service.issue_token(db, user, request)
     log_auth_event(db, user.email, "LOGIN_SUCCESS", "SUCCESS", ip)
 
     return {"access_token": token, "token_type": "bearer", "user": _profile(user)}
@@ -164,13 +165,37 @@ def change_password(body: PasswordChange, request: Request, current_user: User =
     current_user.token_version = (current_user.token_version or 0) + 1
     db.commit()
     log_auth_event(db, current_user.email, "PASSWORD_CHANGED", "SUCCESS", ip)
-    return {"ok": True, "access_token": create_access_token(current_user.email, token_version=current_user.token_version)}
+    session_service.revoke_all_for_user(db, current_user.id, "password-change")
+    db.commit()
+    return {"ok": True, "access_token": session_service.issue_token(db, current_user, request)}
 
 
 @router.post("/logout-all")
 def logout_everywhere(request: Request, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Ends every session of the calling user, on all devices, including this one."""
     current_user.token_version = (current_user.token_version or 0) + 1
+    session_service.revoke_all_for_user(db, current_user.id, "logout-all")
     db.commit()
     log_auth_event(db, current_user.email, "LOGOUT_ALL", "SUCCESS", client_ip(request) or "unknown")
     return {"ok": True}
+
+
+@router.post("/logout")
+def logout(request: Request, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Ends this session only; the user's other browsers stay signed in."""
+    sid = getattr(current_user, "current_session_id", None)
+    if sid:
+        row = db.get(session_service.UserSession, sid)
+        if row is not None:
+            session_service.revoke(db, row, current_user.email)
+            db.commit()
+    return {"ok": True}
+
+
+@router.get("/sessions")
+def my_sessions(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    sid = getattr(current_user, "current_session_id", None)
+    return [{"id": r.id, "ip": r.ip_address or "-", "user_agent": r.user_agent or "-",
+             "created_at": r.created_at.isoformat() if r.created_at else None,
+             "last_seen": r.last_seen.isoformat() if r.last_seen else None, "current": r.id == sid}
+            for r in session_service.active_sessions(db, current_user.id)]

@@ -1,0 +1,136 @@
+"""Administration beyond user records: sessions, forced logout, unlock, bulk actions, settings, alerts, overview."""
+from datetime import datetime, timezone
+from typing import List, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from backend.app.api.deps import require_permission
+from backend.app.api.endpoints.admin import _audit, _check_may_touch, _deny
+from backend.app.core.database import get_db
+from backend.app.models.entities import PasswordHistory, User, UserRole, UserSession
+from backend.app.services import sessions as session_service
+
+router = APIRouter()
+
+
+def _iso(dt):
+    return dt.isoformat() if dt else None
+
+
+# --- sessions -------------------------------------------------------------------------------------------------
+
+@router.get("/sessions")
+def list_sessions(db: Session = Depends(get_db),
+                  current_user: User = Depends(require_permission("admin.users_manage"))):
+    users = {u.id: u for u in db.query(User).all()}
+    sid = getattr(current_user, "current_session_id", None)
+    return [{
+        "id": r.id,
+        "user_id": r.user_id,
+        "email": users[r.user_id].email if r.user_id in users else "?",
+        "role": users[r.user_id].role if r.user_id in users else "?",
+        "ip": r.ip_address or "-",
+        "user_agent": r.user_agent or "-",
+        "created_at": _iso(r.created_at),
+        "last_seen": _iso(r.last_seen),
+        "expires_at": _iso(r.expires_at),
+        "current": r.id == sid,
+    } for r in session_service.active_sessions(db)]
+
+
+@router.post("/sessions/{session_id}/revoke")
+def revoke_session(session_id: str, request: Request, db: Session = Depends(get_db),
+                   current_user: User = Depends(require_permission("admin.users_manage"))):
+    row = db.get(UserSession, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    owner = db.get(User, row.user_id)
+    if owner is not None:
+        _check_may_touch(db, request, current_user, owner, "SESSION_REVOKED")
+    session_service.revoke(db, row, current_user.email)
+    db.commit()
+    _audit(db, request, current_user, "SESSION_REVOKED", owner.email if owner else str(row.user_id),
+           details={"session": session_id[:8], "ip": row.ip_address})
+    return {"status": "success"}
+
+
+# --- actions on users -----------------------------------------------------------------------------------------
+
+@router.post("/users/{user_id}/force-logout")
+def force_logout(user_id: int, request: Request, db: Session = Depends(get_db),
+                 current_user: User = Depends(require_permission("admin.users_manage"))):
+    target = db.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _check_may_touch(db, request, current_user, target, "FORCE_LOGOUT")
+    _sign_out(db, target, current_user.email)
+    db.commit()
+    _audit(db, request, current_user, "FORCE_LOGOUT", target.email)
+    return {"status": "success", "message": f"{target.email} was signed out everywhere"}
+
+
+@router.post("/users/{user_id}/unlock")
+def unlock_user(user_id: int, request: Request, db: Session = Depends(get_db),
+                current_user: User = Depends(require_permission("admin.users_manage"))):
+    target = db.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _check_may_touch(db, request, current_user, target, "USER_UNLOCKED")
+    target.failed_login_attempts = 0
+    target.locked_until = None
+    db.commit()
+    _audit(db, request, current_user, "USER_UNLOCKED", target.email)
+    return {"status": "success"}
+
+
+def _sign_out(db: Session, target: User, by: str) -> None:
+    target.token_version = (target.token_version or 0) + 1
+    session_service.revoke_all_for_user(db, target.id, by)
+
+
+class BulkRequest(BaseModel):
+    ids: List[int] = Field(min_length=1, max_length=200)
+    action: Literal["disable", "enable", "unlock", "force_logout", "delete"]
+
+
+@router.post("/users/bulk")
+def bulk_users(payload: BulkRequest, request: Request, db: Session = Depends(get_db),
+               current_user: User = Depends(require_permission("admin.users_manage"))):
+    """Applies one action to several users, all or nothing: every check runs before anything changes."""
+    action = "USER_BULK_" + payload.action.upper()
+    ids = sorted(set(payload.ids))
+    targets = db.query(User).filter(User.id.in_(ids)).all()
+    if len(targets) != len(ids):
+        raise HTTPException(status_code=404, detail="One or more users were not found")
+    for t in targets:
+        _check_may_touch(db, request, current_user, t, action)
+    removing = payload.action in ("disable", "delete")
+    if removing and current_user.id in ids:
+        _deny(db, request, current_user, action, current_user.email, "You cannot do this to your own account.", 400)
+    if removing:
+        leaving = {t.id for t in targets if t.role == UserRole.ADMIN and t.is_active}
+        stay = db.query(User).filter(User.role == UserRole.ADMIN, User.is_active.is_(True),
+                                     ~User.id.in_(leaving or {0})).count()
+        if leaving and stay == 0:
+            _deny(db, request, current_user, action, f"{len(targets)} users",
+                  "That would leave no active administrator; the system must keep at least one.", 400)
+    for t in targets:
+        if payload.action == "disable":
+            t.is_active = False
+            _sign_out(db, t, current_user.email)
+        elif payload.action == "enable":
+            t.is_active = True
+        elif payload.action == "unlock":
+            t.failed_login_attempts, t.locked_until = 0, None
+        elif payload.action == "force_logout":
+            _sign_out(db, t, current_user.email)
+        elif payload.action == "delete":
+            db.query(UserSession).filter(UserSession.user_id == t.id).delete(synchronize_session=False)
+            db.query(PasswordHistory).filter(PasswordHistory.user_id == t.id).delete(synchronize_session=False)
+            db.delete(t)
+    db.commit()
+    _audit(db, request, current_user, action, f"{len(targets)} users",
+           details={"users": sorted(t.email for t in targets)})
+    return {"status": "success", "count": len(targets)}
