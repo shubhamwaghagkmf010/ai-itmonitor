@@ -18,6 +18,7 @@ from backend.app.api.deps import get_current_user, require_permission, record_au
 from backend.app.core.config import settings
 from backend.app.core.security import secure_equals
 from backend.app.core.netutil import client_ip
+from backend.app.api.confirm import confirm_dangerous
 from backend.app.services.machine_access import machine_guard, accessible_machine_ids, ensure_machine_access, is_restricted
 from backend.app.services.agent_commands import (
     CommandRejected, FINAL_STATUSES, MAX_OUTPUT_LENGTH, REENROLL_AFTER, REPORTABLE_STATUSES,
@@ -842,7 +843,7 @@ def _label(machine: Machine) -> str:
     return f"{machine.hostname} (#{machine.id})"
 
 
-@router.post("/machines/{machine_id}/kill-process", dependencies=[Depends(machine_guard("kill"))])
+@router.post("/machines/{machine_id}/kill-process", dependencies=[Depends(machine_guard("kill")), Depends(confirm_dangerous)])
 def kill_process(machine_id: int, request: Request, pid: int = Query(...), db: Session = Depends(get_db),
                  current_user: User = Depends(require_permission("processes.kill"))):
     machine = _machine_or_404(db, machine_id)
@@ -857,7 +858,7 @@ def kill_process(machine_id: int, request: Request, pid: int = Query(...), db: S
            {"command_id": cmd.id, "pid": pid})
     return {"status": "dispatched", "command_id": cmd.id, "message": f"Kill signal queued for PID {pid}"}
 
-@router.post("/machines/{machine_id}/remote-action", dependencies=[Depends(machine_guard("kill"))])
+@router.post("/machines/{machine_id}/remote-action", dependencies=[Depends(machine_guard("kill")), Depends(confirm_dangerous)])
 def send_remote_action(machine_id: int, payload: RemoteActionPayload, request: Request, db: Session = Depends(get_db),
                        current_user: User = Depends(require_permission("remote_ops.execute"))):
     machine = _machine_or_404(db, machine_id)
@@ -1120,7 +1121,7 @@ def set_machine_mac(machine_id: int, payload: SetMacPayload, request: Request, d
     return {"status": "updated", "mac_address": mac}
 
 
-@router.delete("/machines/{machine_id}", dependencies=[Depends(machine_guard("remove"))])
+@router.delete("/machines/{machine_id}", dependencies=[Depends(machine_guard("remove")), Depends(confirm_dangerous)])
 def delete_machine(machine_id: int, request: Request, uninstall: bool = Query(True), db: Session = Depends(get_db),
                    current_user: User = Depends(require_permission("agents.manage"))):
     """Remove a monitored node.

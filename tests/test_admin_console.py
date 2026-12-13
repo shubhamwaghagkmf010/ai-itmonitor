@@ -386,3 +386,43 @@ def test_deleting_a_machine_removes_it_from_its_groups(client, db):
     assert client.delete(f"{BASE}/agents/machines/{office.id}?uninstall=false", headers=h).status_code == 200
     db.expire_all()
     assert db.query(MachineGroupMember).count() == 0
+
+
+# --- confirming dangerous actions --------------------------------------------------------------------------------
+
+def test_confirmation_is_asked_for_when_the_setting_is_on(client, db):
+    h, office, lab, gid = setup_groups(client, db)
+    assert put(client, h, confirm_dangerous=True).status_code == 200
+    url = f"{BASE}/agents/machines/{office.id}?uninstall=false"
+    r = client.delete(url, headers=h)
+    assert r.status_code == 428 and r.json()["detail"]["code"] == "confirmation_required"
+    assert client.delete(url, headers={**h, "X-Confirm-Password": PASSWORD}).status_code == 428       # no reason given
+    bad = client.delete(url, headers={**h, "X-Confirm-Password": "wrong-password-1", "X-Action-Reason": "cleanup"})
+    assert bad.status_code == 403 and bad.json()["detail"]["code"] == "confirmation_failed"
+    assert client.get(f"{BASE}/agents/machines", headers=h).json()                                    # nothing was removed
+    ok = client.delete(url, headers={**h, "X-Confirm-Password": PASSWORD, "X-Action-Reason": "Retired PC"})
+    assert ok.status_code == 200
+    db.expire_all()
+    from backend.app.models.entities import AuditLog
+    row = db.query(AuditLog).filter_by(action="DANGEROUS_ACTION_CONFIRMED").one()
+    assert row.details == {"reason": "Retired PC"} and row.actor_email == "root@example.com"
+    assert ("DANGEROUS_ACTION_CONFIRM_FAILED", "root@example.com", "FAILED") in actions(db)
+
+
+def test_killing_a_process_also_asks(client, db):
+    h, office, lab, gid = setup_groups(client, db)
+    put(client, h, confirm_dangerous=True)
+    assert client.post(f"{BASE}/agents/machines/{office.id}/kill-process?pid=4321", headers=h).status_code == 428
+    ok = client.post(f"{BASE}/agents/machines/{office.id}/kill-process?pid=4321",
+                     headers={**h, "X-Confirm-Password": PASSWORD, "X-Action-Reason": "runaway process"})
+    assert ok.status_code == 200, ok.text
+
+
+def test_repeated_wrong_confirmation_passwords_are_throttled(client, db):
+    from backend.app.api import confirm
+    confirm._wrong_password.reset()
+    h, office, lab, gid = setup_groups(client, db)
+    put(client, h, confirm_dangerous=True)
+    hd = {**h, "X-Confirm-Password": "wrong-password-1", "X-Action-Reason": "testing"}
+    codes = [client.delete(f"{BASE}/agents/machines/{office.id}?uninstall=false", headers=hd).status_code for _ in range(7)]
+    assert codes[:5] == [403] * 5 and codes[5:] == [429, 429]
