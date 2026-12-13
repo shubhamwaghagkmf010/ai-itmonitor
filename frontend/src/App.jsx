@@ -1,12 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
+import AdminConsole from './admin/AdminConsole';
+import TwoFactorPanel from './admin/TwoFactorPanel';
+import { ConfirmHost } from './admin/confirm';
+import { makeApi } from './admin/api';
 import { 
   Activity, Server, AlertTriangle, ShieldCheck, 
   Cpu, Terminal, CheckCircle2, Sparkles, X, Check, ArrowRight,
   Send, Bot, Search, Filter, Monitor, Trash2, Layers, AlertCircle,
   HardDrive, FileDown, Play, Power, CheckCircle, RefreshCw,
   User as UserIcon, Sliders, Eye, EyeOff, ShieldAlert, Clock,
-  Users, UserPlus, Lock, Key, Shield, FileText, ToggleLeft, ToggleRight,
+  UserPlus, Lock, Key, Shield, FileText, ToggleLeft, ToggleRight,
   Zap, Radio, WifiOff, Wifi, Code, Copy, CheckSquare, ChevronDown, ChevronUp
 } from 'lucide-react';
 import { 
@@ -107,6 +111,9 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [showPwModal, setShowPwModal] = useState(false);
+  const [showTwoFa, setShowTwoFa] = useState(false);
+  const [otp, setOtp] = useState('');
+  const [needOtp, setNeedOtp] = useState(false);
   
   const [machines, setMachines] = useState([]);
   const [wolDevices, setWolDevices] = useState([]);
@@ -166,7 +173,7 @@ export default function App() {
 
   // Admin Console States
   const [usersList, setUsersList] = useState([]);
-  const [auditLogs, setAuditLogs] = useState([]);
+  const [roleOptions, setRoleOptions] = useState([]);
   const [isAdminUserModalOpen, setIsAdminUserModalOpen] = useState(false);
   const [editingUserId, setEditingUserId] = useState(null);
   const [userFormData, setUserFormData] = useState({
@@ -227,6 +234,7 @@ export default function App() {
       const params = new URLSearchParams();
       params.append('username', email.trim());
       params.append('password', password.trim());
+      if (needOtp && otp.trim()) params.append('otp', otp.trim());
       
       const res = await axios.post(`${API_BASE}/auth/login`, params, {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
@@ -241,11 +249,18 @@ export default function App() {
         setToken(newToken);
         setCurrentUser(userProfile);
         setActiveView('MONITORING');
+        setOtp('');
+        setNeedOtp(false);
         showToast(`Welcome, ${userProfile.full_name || userProfile.email}!`);
         fetchData(newToken);
       }
     } catch (err) {
-      setError(err.response?.data?.detail || 'Authentication failed.');
+      const d = err.response?.data?.detail;
+      if (d && typeof d === 'object') {
+        if (d.code === 'otp_required') { setNeedOtp(true); setError(''); } else { setError(d.message || 'Authentication failed.'); }
+      } else {
+        setError(d || 'Authentication failed.');
+      }
     } finally {
       setIsLoggingIn(false);
     }
@@ -530,12 +545,12 @@ export default function App() {
   const fetchAdminData = async () => {
     if (!token || !hasPerm('admin.users_manage')) return;
     try {
-      const [usersRes, logsRes] = await Promise.all([
+      const [usersRes, rolesRes] = await Promise.all([
         axios.get(`${API_BASE}/admin/users`, { headers: { Authorization: `Bearer ${token}` } }),
-        axios.get(`${API_BASE}/admin/audit-logs`, { headers: { Authorization: `Bearer ${token}` } })
+        axios.get(`${API_BASE}/admin/roles`, { headers: { Authorization: `Bearer ${token}` } })
       ]);
       setUsersList(usersRes.data || []);
-      setAuditLogs(logsRes.data || []);
+      setRoleOptions((rolesRes.data?.roles || []).map((r) => r.name));
     } catch (err) {
       console.error(err);
     }
@@ -789,18 +804,6 @@ export default function App() {
     }
   };
 
-  const handleToggleUserActive = async (u) => {
-    try {
-      await axios.patch(`${API_BASE}/admin/users/${u.id}`, { is_active: !u.is_active }, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      showToast(`User status updated.`);
-      fetchAdminData();
-    } catch (err) {
-      alert("Failed to update status.");
-    }
-  };
-
   const handleKillProcess = async (pid, procName) => {
     if (!hasPerm('processes.kill')) return alert("Unauthorized.");
     if (!window.confirm(`⚠️ Terminate PID ${pid} (${procName})?`)) return;
@@ -1033,6 +1036,12 @@ export default function App() {
               <label className="block text-xs font-semibold text-slate-300 mb-1">Password</label>
               <input type="password" required value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-[#0f172a] border border-[#334155] rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-teal-500" />
             </div>
+            {needOtp && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">Authenticator code</label>
+                <input type="text" inputMode="numeric" autoComplete="one-time-code" autoFocus required value={otp} onChange={(e) => setOtp(e.target.value)} placeholder="6-digit code, or a recovery code" className="w-full bg-[#0f172a] border border-[#334155] rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-teal-500" />
+              </div>
+            )}
             <button type="submit" disabled={isLoggingIn} className="w-full bg-teal-600 hover:bg-teal-500 text-white font-semibold py-2.5 rounded-lg text-sm transition disabled:opacity-50">
               {isLoggingIn ? 'Authenticating...' : 'Sign In to Estate'}
             </button>
@@ -1109,6 +1118,9 @@ export default function App() {
           <span className="text-slate-400 flex items-center gap-2 text-xs">
             <ShieldCheck className="w-4 h-4 text-emerald-400" /> {currentUser?.full_name || currentUser?.email} [{currentUser?.role}]
           </span>
+          <button onClick={() => setShowTwoFa(true)} className="text-xs bg-[#1f2937] hover:bg-teal-900/50 text-slate-300 px-3 py-1.5 rounded transition border border-[#374151]">
+            Two-factor
+          </button>
           <button onClick={() => setShowPwModal(true)} className="text-xs bg-[#1f2937] hover:bg-teal-900/50 text-slate-300 px-3 py-1.5 rounded transition border border-[#374151]">
             Change password
           </button>
@@ -1118,6 +1130,18 @@ export default function App() {
         </div>
       </header>
 
+      <ConfirmHost />
+      {showTwoFa && (
+        <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
+          <div className="bg-[#1e293b] border border-[#334155] rounded-2xl p-6 max-w-lg w-full shadow-2xl space-y-3 max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between items-center">
+              <h3 className="text-white font-bold">Two-factor sign-in</h3>
+              <button onClick={() => setShowTwoFa(false)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+            </div>
+            <TwoFactorPanel api={makeApi(API_BASE, token)} toast={showToast} />
+          </div>
+        </div>
+      )}
       {showPwModal && (
         <ForcedPasswordChange token={token} onCancel={() => setShowPwModal(false)} onDone={(t) => { handlePasswordChanged(t); setShowPwModal(false); }} />
       )}
@@ -2579,131 +2603,18 @@ export default function App() {
 
       {/* VIEW 2: MAIN ADMIN CONSOLE */}
       {activeView === 'ADMIN_CONSOLE' && hasPerm('admin.users_manage') && (
-        <main className="p-6 flex-1 space-y-6 max-w-7xl mx-auto w-full mb-16">
-          <div className="flex justify-between items-center bg-[#131d31] p-5 rounded-2xl border border-[#1e293b]">
-            <div>
-              <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                <Shield className="w-5 h-5 text-teal-400" /> Main Administration Console
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">Centralized User Access Management, Widget Granular Permissions & Security Audit Stream</p>
-            </div>
-            <button
-              onClick={handleOpenCreateUser}
-              className="bg-teal-600 hover:bg-teal-500 text-white px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"
-            >
-              <UserPlus className="w-4 h-4" /> Create New User
-            </button>
-          </div>
-
-          {/* User Management Table */}
-          <div className="bg-[#131d31] border border-[#1e293b] rounded-2xl overflow-hidden">
-            <div className="p-4 border-b border-[#1e293b] bg-[#0f172a]/50">
-              <h3 className="font-semibold text-white text-sm flex items-center gap-2">
-                <Users className="w-4 h-4 text-teal-400" /> Corporate Users & Granted Permissions ({usersList.length})
-              </h3>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm text-slate-300">
-                <thead className="bg-[#0f172a] text-xs text-slate-400 uppercase border-b border-[#1e293b]">
-                  <tr>
-                    <th className="px-6 py-3">User & Email</th>
-                    <th className="px-6 py-3">Role</th>
-                    <th className="px-6 py-3">Status</th>
-                    <th className="px-6 py-3">Active Widgets Allowed</th>
-                    <th className="px-6 py-3">Last Login</th>
-                    <th className="px-6 py-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1e293b]">
-                  {usersList.map((u) => {
-                    const allowedCount = Object.values(u.widget_permissions || {}).filter(Boolean).length;
-                    return (
-                      <tr key={u.id} className="hover:bg-[#1e293b]/60 transition">
-                        <td className="px-6 py-3.5">
-                          <div className="font-medium text-white">{u.full_name || 'System User'}</div>
-                          <div className="text-xs text-slate-400 font-mono">{u.email}</div>
-                        </td>
-                        <td className="px-6 py-3.5">
-                          <span className="px-2.5 py-0.5 rounded text-xs font-semibold bg-teal-950 text-teal-400 border border-teal-800">
-                            {u.role}
-                          </span>
-                        </td>
-                        <td className="px-6 py-3.5">
-                          <span className={`px-2 py-0.5 rounded text-xs font-semibold ${
-                            u.is_active ? 'bg-emerald-950 text-emerald-400 border border-emerald-800' : 'bg-red-950 text-red-400 border border-red-800'
-                          }`}>
-                            {u.is_active ? 'ACTIVE' : 'DISABLED'}
-                          </span>
-                        </td>
-                        <td className="px-6 py-3.5 text-xs text-slate-300">
-                          {allowedCount} of 8 Widgets Visible
-                        </td>
-                        <td className="px-6 py-3.5 text-xs text-slate-400">
-                          {u.last_login ? new Date(u.last_login).toLocaleString() : 'Never'}
-                        </td>
-                        <td className="px-6 py-3.5 text-right space-x-2">
-                          <button
-                            onClick={() => handleOpenEditUser(u)}
-                            className="text-xs bg-[#1e293b] hover:bg-[#334155] text-slate-200 px-3 py-1.5 rounded transition border border-[#374151]"
-                          >
-                            Edit Permissions & Widgets
-                          </button>
-                          <button
-                            onClick={() => handleToggleUserActive(u)}
-                            className={`text-xs px-2.5 py-1.5 rounded transition border ${
-                              u.is_active ? 'bg-red-950 text-red-400 border-red-800' : 'bg-emerald-950 text-emerald-400 border-emerald-800'
-                            }`}
-                          >
-                            {u.is_active ? 'Disable' : 'Enable'}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Security Audit Log Stream */}
-          <div className="bg-[#131d31] border border-[#1e293b] rounded-2xl overflow-hidden">
-            <div className="p-4 border-b border-[#1e293b] bg-[#0f172a]/50">
-              <h3 className="font-semibold text-white text-sm flex items-center gap-2">
-                <FileText className="w-4 h-4 text-teal-400" /> Real-Time Security Audit Stream (Latest 100 Events)
-              </h3>
-            </div>
-            <div className="overflow-x-auto max-h-80 overflow-y-auto">
-              <table className="w-full text-left text-xs text-slate-300 font-mono">
-                <thead className="bg-[#0b0f19] text-slate-400 uppercase border-b border-[#1e293b] sticky top-0">
-                  <tr>
-                    <th className="px-6 py-2.5">Timestamp</th>
-                    <th className="px-6 py-2.5">Actor</th>
-                    <th className="px-6 py-2.5">Security Action</th>
-                    <th className="px-6 py-2.5">Target</th>
-                    <th className="px-6 py-2.5">Result</th>
-                    <th className="px-6 py-2.5">IP Address</th>
-                  </tr>
-               </thead>
-                <tbody className="divide-y divide-[#1e293b]">
-                  {auditLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-[#1e293b]/40 transition">
-                      <td className="px-6 py-2 text-slate-400">{log.timestamp}</td>
-                      <td className="px-6 py-2 text-teal-300 font-semibold">{log.actor}</td>
-                      <td className="px-6 py-2 text-white">{log.action}</td>
-                      <td className="px-6 py-2 text-slate-300">{log.target || '-'}</td>
-                      <td className="px-6 py-2">
-                        <span className={`px-1.5 py-0.5 rounded ${log.result === 'SUCCESS' ? 'text-emerald-400 bg-emerald-950' : 'text-red-400 bg-red-950'}`}>
-                          {log.result}
-                        </span>
-                      </td>
-                      <td className="px-6 py-2 text-slate-400">{log.ip}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </main>
+        <AdminConsole
+          token={token}
+          API_BASE={API_BASE}
+          currentUser={currentUser}
+          hasPerm={hasPerm}
+          showToast={showToast}
+          users={usersList}
+          onCreateUser={handleOpenCreateUser}
+          onEditUser={handleOpenEditUser}
+          refreshUsers={fetchAdminData}
+          onRolesChanged={fetchAdminData}
+        />
       )}
 
       {/* FLOATING AI SRE ASSISTANT CHAT */}
@@ -2850,6 +2761,9 @@ export default function App() {
                     <option value="MANAGER">MANAGER (Incidents & Analytics)</option>
                     <option value="OPERATOR">OPERATOR (Monitoring, WOL & Remote Ops)</option>
                     <option value="VIEWER">VIEWER (Read-Only)</option>
+                    {roleOptions.filter((r) => !['ADMIN', 'MANAGER', 'OPERATOR', 'VIEWER'].includes(r)).map((r) => (
+                      <option key={r} value={r}>{r} (custom role)</option>
+                    ))}
                   </select>
                 </div>
               </div>
