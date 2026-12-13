@@ -34,6 +34,11 @@ def upgrade() -> None:
     if not _has_column("users", "totp_enabled"):
         op.add_column("users", sa.Column("totp_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
 
+    if not _has_column("users", "totp_last_step"):
+        op.add_column("users", sa.Column("totp_last_step", sa.Integer(), nullable=True))
+    if not _has_column("users", "totp_recovery"):
+        op.add_column("users", sa.Column("totp_recovery", sa.JSON(), nullable=True))
+
     have = _tables()
     if "user_sessions" not in have:
         op.create_table(
@@ -116,5 +121,5 @@ def downgrade() -> None:
     for t in ("group_access", "machine_group_members", "machine_groups", "role_definitions",
               "password_history", "system_settings", "user_sessions"):
         op.drop_table(t)
-    for c in ("totp_enabled", "totp_secret", "password_changed_at"):
+    for c in ("totp_recovery", "totp_last_step", "totp_enabled", "totp_secret", "password_changed_at"):
         op.drop_column("users", c)

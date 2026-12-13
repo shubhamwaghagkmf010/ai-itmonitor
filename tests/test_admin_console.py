@@ -496,3 +496,118 @@ def test_a_quiet_log_raises_no_alerts(client, db):
     h = admin_headers(client, db)
     add_audit(db, "ok@x.y", "LOGIN_FAILED", "ok@x.y", "FAILED")
     assert client.get(f"{BASE}/admin/alerts", headers=h).json()["alerts"] == []
+
+
+# --- two-factor sign-in ---------------------------------------------------------------------------------------------
+
+def test_totp_matches_the_rfc_6238_test_vector():
+    from backend.app.services import totp
+    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"          # ASCII "12345678901234567890"
+    assert totp.verify(secret, "287082", now=59) is not None            # RFC 6238 appendix B, T=59 (last 6 of 94287082)
+    assert totp.verify(secret, "287082", now=59 + 30) is not None       # one step of clock drift is tolerated
+    assert totp.verify(secret, "287082", now=59 + 95) is None           # but not three
+    assert totp.verify(secret, "28708", now=59) is None and totp.verify(secret, "abcdef", now=59) is None
+    step = totp.verify(secret, "287082", now=59)
+    assert totp.verify(secret, "287082", last_step=step, now=59) is None  # a code is good once
+    uri = totp.provisioning_uri("a@b.c", secret)
+    assert uri.startswith("otpauth://totp/AI-ITMonitor:a%40b.c?secret=") and "period=30" in uri
+
+
+def current_code(secret):
+    import time
+    from backend.app.services import totp
+    return totp._code(secret, int(time.time() // 30))
+
+
+def enrol(client, db, headers, email):
+    s = client.post(f"{BASE}/auth/2fa/setup", headers=headers, json={"password": PASSWORD})
+    assert s.status_code == 200, s.text
+    secret = s.json()["secret"]
+    e = client.post(f"{BASE}/auth/2fa/enable", headers=headers, json={"code": current_code(secret)})
+    assert e.status_code == 200, e.text
+    return secret, e.json()["recovery_codes"]
+
+
+def test_two_factor_enrolment_and_login(client, db):
+    from backend.app.services import totp
+    make_user(db, "tina@example.com", role="VIEWER")
+    h = bearer(client, "tina@example.com")
+    assert client.post(f"{BASE}/auth/2fa/setup", headers=h, json={"password": "wrong-password-1"}).status_code == 400
+    assert client.post(f"{BASE}/auth/2fa/enable", headers=h, json={"code": "000000"}).status_code == 400   # not started
+    secret, recovery = enrol(client, db, h, "tina@example.com")
+    assert len(recovery) == 8 and all(len(c) == 10 for c in recovery)
+    assert client.get(f"{BASE}/auth/me", headers=h).json()["totp_enabled"] is True
+    # password alone no longer signs in
+    r = login(client, "tina@example.com")
+    assert r.status_code == 401 and r.json()["detail"]["code"] == "otp_required"
+    wrong = client.post(f"{BASE}/auth/login", data={"username": "tina@example.com", "password": PASSWORD, "otp": "123456"})
+    assert wrong.status_code == 401 and wrong.json()["detail"]["code"] == "otp_invalid"
+    # the code used to enable is spent; the next time step's code is accepted
+    import time
+    nxt = totp._code(secret, int(time.time() // 30) + 1)
+    ok = client.post(f"{BASE}/auth/login", data={"username": "tina@example.com", "password": PASSWORD, "otp": nxt})
+    assert ok.status_code == 200
+    replay = client.post(f"{BASE}/auth/login", data={"username": "tina@example.com", "password": PASSWORD, "otp": nxt})
+    assert replay.status_code == 401                                        # the same code cannot be used twice
+    assert ("LOGIN_2FA_FAILED", "tina@example.com", "FAILED") in actions(db)
+
+
+def test_a_wrong_password_never_reveals_that_two_factor_is_on(client, db):
+    make_user(db, "uma@example.com", role="VIEWER")
+    enrol(client, db, bearer(client, "uma@example.com"), "uma@example.com")
+    r = login(client, "uma@example.com", "wrong-password-1")
+    assert r.status_code == 401 and r.json()["detail"] == "Incorrect email or password"
+
+
+def test_guessing_codes_locks_the_account(client, db):
+    make_user(db, "vic@example.com", role="VIEWER")
+    enrol(client, db, bearer(client, "vic@example.com"), "vic@example.com")
+    for _ in range(5):
+        client.post(f"{BASE}/auth/login", data={"username": "vic@example.com", "password": PASSWORD, "otp": "111111"})
+    assert login(client, "vic@example.com").status_code == 403
+
+
+def test_a_recovery_code_works_once(client, db):
+    make_user(db, "walt@example.com", role="VIEWER")
+    _, recovery = enrol(client, db, bearer(client, "walt@example.com"), "walt@example.com")
+    code = recovery[0]
+    go = lambda c: client.post(f"{BASE}/auth/login", data={"username": "walt@example.com", "password": PASSWORD, "otp": c})
+    assert go(code.lower()).status_code == 200
+    assert go(code).status_code == 401
+    assert go(recovery[1][:5] + "-" + recovery[1][5:]).status_code == 200      # dashes are tolerated
+    assert ("RECOVERY_CODE_USED", "walt@example.com", "SUCCESS") in actions(db)
+
+
+def test_turning_two_factor_off_needs_password_and_code_and_an_admin_can_reset_it(client, db):
+    h = admin_headers(client, db)
+    u = make_user(db, "xena@example.com", role="VIEWER")
+    hx = bearer(client, "xena@example.com")
+    secret, recovery = enrol(client, db, hx, "xena@example.com")
+    assert client.post(f"{BASE}/auth/2fa/disable", headers=hx, json={"password": PASSWORD, "code": "000000"}).status_code == 400
+    assert client.post(f"{BASE}/auth/2fa/disable", headers=hx, json={"password": "nope-nope-nope-1", "code": recovery[0]}).status_code == 400
+    assert client.post(f"{BASE}/auth/2fa/disable", headers=hx, json={"password": PASSWORD, "code": recovery[0]}).status_code == 200
+    assert login(client, "xena@example.com").status_code == 200
+    # lost phone: an administrator resets it
+    secret, _ = enrol(client, db, bearer(client, "xena@example.com"), "xena@example.com")
+    assert login(client, "xena@example.com").status_code == 401
+    assert client.post(f"{BASE}/admin/users/{u.id}/reset-2fa", headers=h).status_code == 200
+    assert login(client, "xena@example.com").status_code == 200
+    assert ("TWOFA_RESET", "root@example.com", "SUCCESS") in actions(db)
+
+
+def test_requiring_two_factor_for_administrators(client, db):
+    h = admin_headers(client, db)
+    assert put(client, h, require_2fa_admin=True).status_code == 400                 # would lock the caller out
+    secret, recovery = enrol(client, db, h, "root@example.com")
+    assert put(client, h, require_2fa_admin=True).status_code == 200
+    # a second administrator without it is kept out of the console until they enrol, but can still sign in
+    make_user(db, "boss2@example.com")
+    h2 = bearer(client, "boss2@example.com")
+    r = client.get(f"{BASE}/admin/users", headers=h2)
+    assert r.status_code == 403 and "Two-factor" in r.text
+    assert client.get(f"{BASE}/auth/me", headers=h2).status_code == 200
+    assert client.post(f"{BASE}/auth/2fa/setup", headers=h2, json={"password": PASSWORD}).status_code == 200
+    alert_types = [a["type"] for a in client.get(f"{BASE}/admin/alerts", headers=h).json()["alerts"]]
+    assert "admin_no_2fa" in alert_types
+    # and a required administrator cannot switch it off for themselves
+    assert client.post(f"{BASE}/auth/2fa/disable", headers=h, json={"password": PASSWORD, "code": recovery[0]}).status_code == 400

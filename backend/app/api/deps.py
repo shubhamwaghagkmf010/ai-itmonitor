@@ -82,6 +82,10 @@ def require_permission(required_permission: str) -> Callable:
                            request: Request = None) -> User:
         if required_permission.startswith("admin."):
             from backend.app.services.settings_store import get_setting, ip_allowed
+            if (current_user.role == UserRole.ADMIN and not current_user.totp_enabled
+                    and get_setting(db, "require_2fa_admin")):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                    detail="Two-factor sign-in is required for administrators. Set it up first.")
             allow = get_setting(db, "admin_ip_allowlist")
             ip = (netutil.client_ip(request) if request is not None else "") or ""
             if allow and not ip_allowed(allow, ip):

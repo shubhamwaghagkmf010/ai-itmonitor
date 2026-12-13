@@ -141,6 +141,9 @@ def list_users(
             "permissions": effective_perms,
             "widget_permissions": effective_widgets,
             "last_login": last_login_str,
+            "totp_enabled": bool(u.totp_enabled),
+            "locked": bool(u.locked_until and (u.locked_until if u.locked_until.tzinfo else u.locked_until.replace(tzinfo=timezone.utc)) > datetime.now(timezone.utc)),
+            "must_change_password": bool(u.must_change_password),
             "created_at": created_at_str
         })
     return results

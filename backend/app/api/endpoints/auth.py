@@ -1,5 +1,6 @@
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from typing import List, Optional
+from fastapi import APIRouter, Depends, Form, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from backend.app.models.entities import User, AuditLog, DEFAULT_PERMISSIONS, DEFAULT_WIDGETS
 from backend.app.api.deps import get_current_user
 from backend.app.services import sessions as session_service
+from backend.app.services import totp
 
 router = APIRouter()
 
@@ -72,11 +74,55 @@ def _profile(user: User) -> dict:
         "permissions": effective_perms,
         "widget_permissions": effective_widgets,
         "must_change_password": bool(getattr(user, "must_change_password", False)),
+        "totp_enabled": bool(user.totp_enabled),
     }
 
 
+def _count_failure(db: Session, user: User, now) -> None:
+    user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
+    if user.failed_login_attempts >= get_setting(db, "max_failed_logins"):
+        user.locked_until = now + timedelta(minutes=get_setting(db, "lockout_minutes"))
+    db.commit()
+
+
+def _check_second_factor(db: Session, user: User, supplied, now, ip: str) -> None:
+    """Called once the password is right. A wrong code counts against the same lockout as a wrong password,
+    so six-digit codes cannot be guessed their way through."""
+    code = (supplied or "").strip()
+    if not code:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail={"code": "otp_required", "message": "Enter the 6-digit code from your authenticator app."},
+                            headers={"WWW-Authenticate": "Bearer"})
+    step = totp.verify(user.totp_secret or "", code, user.totp_last_step)
+    if step is not None:
+        user.totp_last_step = step
+        return
+    if _use_recovery_code(user, code):
+        log_auth_event(db, user.email, "RECOVERY_CODE_USED", "SUCCESS", ip)
+        return
+    _count_failure(db, user, now)
+    log_auth_event(db, user.email, "LOGIN_2FA_FAILED", "FAILED", ip)
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail={"code": "otp_invalid", "message": "That code is not correct."},
+                        headers={"WWW-Authenticate": "Bearer"})
+
+
+def _use_recovery_code(user: User, code: str) -> bool:
+    normalised = code.replace("-", "").replace(" ", "").upper()
+    if len(normalised) != 10:
+        return False
+    remaining = list(user.totp_recovery or [])
+    for h in remaining:
+        if verify_password(normalised, h):
+            remaining.remove(h)
+            user.totp_recovery = remaining  # each recovery code works once
+            return True
+    return False
+
+
 @router.post("/login")
-def login(request: Request, db: Session = Depends(get_db), form_data: OAuth2PasswordRequestForm = Depends()):
+def login(request: Request, db: Session = Depends(get_db), form_data: OAuth2PasswordRequestForm = Depends(),
+          otp: Optional[str] = Form(None)):
     ip = client_ip(request) or "unknown"
     username = (form_data.username or "").strip()
 
@@ -105,10 +151,7 @@ def login(request: Request, db: Session = Depends(get_db), form_data: OAuth2Pass
 
     if not user or not password_ok:
         if user:
-            user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
-            if user.failed_login_attempts >= get_setting(db, "max_failed_logins"):
-                user.locked_until = now + timedelta(minutes=get_setting(db, "lockout_minutes"))
-            db.commit()
+            _count_failure(db, user, now)
         log_auth_event(db, username, "LOGIN_FAILED", "FAILED", ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -119,6 +162,9 @@ def login(request: Request, db: Session = Depends(get_db), form_data: OAuth2Pass
     if not user.is_active:
         log_auth_event(db, user.email, "LOGIN_BLOCKED_INACTIVE", "DENIED", ip)
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled. Contact Main Admin.")
+
+    if user.totp_enabled:
+        _check_second_factor(db, user, otp, now, ip)
 
     user.failed_login_attempts = 0
     user.locked_until = None
@@ -202,3 +248,83 @@ def my_sessions(current_user: User = Depends(get_current_user), db: Session = De
              "created_at": r.created_at.isoformat() if r.created_at else None,
              "last_seen": r.last_seen.isoformat() if r.last_seen else None, "current": r.id == sid}
             for r in session_service.active_sessions(db, current_user.id)]
+
+
+# --- two-factor sign-in ---------------------------------------------------------------------------------------
+
+class PasswordOnly(BaseModel):
+    password: str = Field(max_length=1024)
+
+
+class CodeBody(BaseModel):
+    code: str = Field(max_length=32)
+
+
+class DisableBody(BaseModel):
+    password: str = Field(max_length=1024)
+    code: str = Field(max_length=32)
+
+
+def _reauthenticate(db: Session, user: User, password: str, request: Request) -> None:
+    if _password_change_limit.is_limited(user.email.lower()):
+        raise HTTPException(status_code=429, detail="Too many attempts. Wait a minute and try again.", headers={"Retry-After": "60"})
+    if not verify_password(password, user.hashed_password):
+        _password_change_limit.record(user.email.lower())
+        log_auth_event(db, user.email, "REAUTH_FAILED", "FAILED", client_ip(request) or "unknown")
+        raise HTTPException(status_code=400, detail="Password is incorrect")
+
+
+@router.post("/2fa/setup")
+def twofa_setup(body: PasswordOnly, request: Request, current_user: User = Depends(get_current_user),
+                db: Session = Depends(get_db)):
+    """Starts enrolment: makes a new secret to type or scan into an authenticator app. Two-factor stays off
+    until a code from the app is confirmed with /2fa/enable."""
+    if current_user.totp_enabled:
+        raise HTTPException(status_code=400, detail="Two-factor sign-in is already on. Turn it off first to enrol a new device.")
+    _reauthenticate(db, current_user, body.password, request)
+    current_user.totp_secret = totp.new_secret()
+    db.commit()
+    return {"secret": current_user.totp_secret, "otpauth_uri": totp.provisioning_uri(current_user.email, current_user.totp_secret)}
+
+
+@router.post("/2fa/enable")
+def twofa_enable(body: CodeBody, request: Request, current_user: User = Depends(get_current_user),
+                 db: Session = Depends(get_db)):
+    if current_user.totp_enabled:
+        raise HTTPException(status_code=400, detail="Two-factor sign-in is already on.")
+    if not current_user.totp_secret:
+        raise HTTPException(status_code=400, detail="Start setup first.")
+    if _password_change_limit.is_limited(current_user.email.lower()):
+        raise HTTPException(status_code=429, detail="Too many attempts. Wait a minute and try again.", headers={"Retry-After": "60"})
+    step = totp.verify(current_user.totp_secret, body.code)
+    if step is None:
+        _password_change_limit.record(current_user.email.lower())
+        raise HTTPException(status_code=400, detail="That code is not correct. Check the phone's clock and try the next code.")
+    codes = totp.new_recovery_codes()
+    current_user.totp_enabled = True
+    current_user.totp_last_step = step
+    current_user.totp_recovery = [get_password_hash(c) for c in codes]
+    db.commit()
+    log_auth_event(db, current_user.email, "TWOFA_ENABLED", "SUCCESS", client_ip(request) or "unknown")
+    return {"ok": True, "recovery_codes": codes}
+
+
+@router.post("/2fa/disable")
+def twofa_disable(body: DisableBody, request: Request, current_user: User = Depends(get_current_user),
+                  db: Session = Depends(get_db)):
+    if not current_user.totp_enabled:
+        raise HTTPException(status_code=400, detail="Two-factor sign-in is not on.")
+    _reauthenticate(db, current_user, body.password, request)
+    step = totp.verify(current_user.totp_secret or "", body.code, current_user.totp_last_step)
+    if step is None and not _use_recovery_code(current_user, body.code):
+        _password_change_limit.record(current_user.email.lower())
+        raise HTTPException(status_code=400, detail="That code is not correct.")
+    if current_user.role == "ADMIN" and get_setting(db, "require_2fa_admin"):
+        raise HTTPException(status_code=400, detail="Administrators are required to use two-factor sign-in.")
+    current_user.totp_enabled = False
+    current_user.totp_secret = None
+    current_user.totp_recovery = None
+    current_user.totp_last_step = None
+    db.commit()
+    log_auth_event(db, current_user.email, "TWOFA_DISABLED", "SUCCESS", client_ip(request) or "unknown")
+    return {"ok": True}

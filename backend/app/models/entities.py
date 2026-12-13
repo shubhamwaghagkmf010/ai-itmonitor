@@ -109,6 +109,8 @@ class User(Base):
     # Two-factor sign-in (TOTP). The secret is only ever shown once, while it is being set up.
     totp_secret = Column(String(64), nullable=True)
     totp_enabled = Column(Boolean, default=False, nullable=False, server_default=false())
+    totp_last_step = Column(Integer, nullable=True)   # the newest code accepted, so a code cannot be used twice
+    totp_recovery = Column(JSON, nullable=True)       # hashes of the one-time recovery codes
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=True)
 

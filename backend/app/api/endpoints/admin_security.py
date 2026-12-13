@@ -98,6 +98,22 @@ def _sign_out(db: Session, target: User, by: str) -> None:
     session_service.revoke_all_for_user(db, target.id, by)
 
 
+@router.post("/users/{user_id}/reset-2fa")
+def reset_two_factor(user_id: int, request: Request, db: Session = Depends(get_db),
+                     current_user: User = Depends(require_permission("admin.users_manage"))):
+    """For a person who lost their phone: turns two-factor off for them and signs them out; they sign in
+    with their password and enrol again."""
+    target = db.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _check_may_touch(db, request, current_user, target, "TWOFA_RESET")
+    target.totp_enabled, target.totp_secret, target.totp_recovery, target.totp_last_step = False, None, None, None
+    _sign_out(db, target, current_user.email)
+    db.commit()
+    _audit(db, request, current_user, "TWOFA_RESET", target.email)
+    return {"status": "success"}
+
+
 class BulkRequest(BaseModel):
     ids: List[int] = Field(min_length=1, max_length=200)
     action: Literal["disable", "enable", "unlock", "force_logout", "delete"]
@@ -166,6 +182,9 @@ def change_settings(changes: Dict[str, Any], request: Request, db: Session = Dep
             clean[key] = settings_store.validate(key, value)
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e))
+    if clean.get("require_2fa_admin") and not current_user.totp_enabled:
+        raise HTTPException(status_code=400, detail="Turn on two-factor sign-in for your own account first, "
+                                                    "otherwise you would lock yourself out.")
     allow = clean.get("admin_ip_allowlist")
     if allow and not settings_store.ip_allowed(allow, netutil.client_ip(request) or ""):
         raise HTTPException(status_code=400, detail="That list does not include your own address, which would lock you out.")

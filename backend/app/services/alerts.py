@@ -102,6 +102,13 @@ def compute_alerts(db: Session, hours: int = 24) -> List[dict]:
         alerts.append(_alert("settings_changed", "low", f"{len(changes)} settings change(s)",
                              f"Last by {changes[0].actor_email}: {changes[0].target}", len(changes),
                              _aware(changes[0].timestamp)))
+    from backend.app.services.settings_store import get_setting
+    if get_setting(db, "require_2fa_admin"):
+        lacking = sorted(u.email for u in db.query(User).filter(User.role == UserRole.ADMIN, User.is_active.is_(True),
+                                                                User.totp_enabled.is_(False)).all())
+        if lacking:
+            alerts.append(_alert("admin_no_2fa", "medium", f"{len(lacking)} administrator(s) have not set up two-factor sign-in",
+                                 ", ".join(lacking[:5]), len(lacking), now))
     order = {"high": 0, "medium": 1, "low": 2}
     alerts.sort(key=lambda a: (order[a["severity"]], a["last_seen"] or ""), reverse=False)
     return alerts
