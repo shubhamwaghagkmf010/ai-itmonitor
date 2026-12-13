@@ -8,7 +8,7 @@ from backend.app.core.database import get_db
 from backend.app.core.netutil import client_ip
 from backend.app.core.security import get_password_hash, check_password_policy
 from backend.app.models.entities import (
-    User, UserRole, AuditLog, DEFAULT_PERMISSIONS, DEFAULT_WIDGETS
+    User, UserRole, AuditLog, DEFAULT_PERMISSIONS, DEFAULT_WIDGETS, UserSession, PasswordHistory
 )
 from backend.app.api.deps import get_current_user, has_permission, require_permission, record_audit_event
 from backend.app.core.config import settings
@@ -275,6 +275,34 @@ def reset_user_password(
     _audit(db, request, current_user, "PASSWORD_RESET_BY_ADMIN", target_user.email)
 
     return {"status": "success", "message": f"Password reset successfully for user {target_user.email}"}
+
+@router.delete("/users/{user_id}")
+@router.delete("/users/{user_id}/")
+def delete_user(
+    user_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("admin.users_manage"))
+):
+    """Removes an account for good. Disabling is the reversible way; this is for accounts that are gone."""
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    _check_may_touch(db, request, current_user, target, "USER_DELETED")
+    if target.id == current_user.id:
+        _deny(db, request, current_user, "USER_DELETED", target.email, "You cannot delete your own account.", 400)
+    if target.role == UserRole.ADMIN and target.is_active and _active_admins_other_than(db, target.id) == 0:
+        _deny(db, request, current_user, "USER_DELETED", target.email,
+              "This is the last active administrator; the system must keep at least one.", 400)
+    email = target.email
+    # SQLite (tests) does not enforce ON DELETE CASCADE, so the dependants go explicitly.
+    db.query(UserSession).filter(UserSession.user_id == target.id).delete(synchronize_session=False)
+    db.query(PasswordHistory).filter(PasswordHistory.user_id == target.id).delete(synchronize_session=False)
+    db.delete(target)
+    db.commit()
+    _audit(db, request, current_user, "USER_DELETED", email, details={"role": target.role})
+    return {"status": "success", "message": f"User {email} deleted"}
+
 
 @router.get("/audit-logs")
 @router.get("/audit-logs/")
