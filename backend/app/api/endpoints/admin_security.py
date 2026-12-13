@@ -1,6 +1,6 @@
 """Administration beyond user records: sessions, forced logout, unlock, bulk actions, settings, alerts, overview."""
 from datetime import datetime, timezone
-from typing import List, Literal
+from typing import Any, Dict, List, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -10,7 +10,9 @@ from backend.app.api.deps import require_permission
 from backend.app.api.endpoints.admin import _audit, _check_may_touch, _deny
 from backend.app.core.database import get_db
 from backend.app.models.entities import PasswordHistory, User, UserRole, UserSession
+from backend.app.core import netutil
 from backend.app.services import sessions as session_service
+from backend.app.services import settings_store
 
 router = APIRouter()
 
@@ -134,3 +136,36 @@ def bulk_users(payload: BulkRequest, request: Request, db: Session = Depends(get
     _audit(db, request, current_user, action, f"{len(targets)} users",
            details={"users": sorted(t.email for t in targets)})
     return {"status": "success", "count": len(targets)}
+
+
+# --- settings -------------------------------------------------------------------------------------------------
+
+@router.get("/settings")
+def read_settings(db: Session = Depends(get_db),
+                  current_user: User = Depends(require_permission("admin.users_manage"))):
+    return {"values": settings_store.get_all(db), "spec": settings_store.describe()}
+
+
+@router.put("/settings")
+def change_settings(changes: Dict[str, Any], request: Request, db: Session = Depends(get_db),
+                    current_user: User = Depends(require_permission("admin.users_manage"))):
+    """Only an administrator changes how the system is run. Nothing is saved unless every value is valid."""
+    if current_user.role != UserRole.ADMIN:
+        _deny(db, request, current_user, "SETTINGS_CHANGED", "settings", "Only an administrator can change settings.")
+    if not changes or len(changes) > 30:
+        raise HTTPException(status_code=422, detail="Send between 1 and 30 settings.")
+    clean = {}
+    for key, value in changes.items():
+        try:
+            clean[key] = settings_store.validate(key, value)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    allow = clean.get("admin_ip_allowlist")
+    if allow and not settings_store.ip_allowed(allow, netutil.client_ip(request) or ""):
+        raise HTTPException(status_code=400, detail="That list does not include your own address, which would lock you out.")
+    before = settings_store.get_all(db)
+    for key, value in clean.items():
+        settings_store.set_setting(db, key, value, current_user.email)
+    _audit(db, request, current_user, "SETTINGS_CHANGED", ", ".join(sorted(clean)),
+           details={k: {"from": before[k], "to": v} for k, v in clean.items() if before[k] != v})
+    return {"status": "success", "values": settings_store.get_all(db)}

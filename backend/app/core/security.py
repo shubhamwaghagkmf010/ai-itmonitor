@@ -27,11 +27,12 @@ _COMMON_PASSWORDS = {
 }
 
 
-def check_password_policy(password: str, email: Optional[str] = None) -> Optional[str]:
+def check_password_policy(password: str, email: Optional[str] = None, min_length: Optional[int] = None) -> Optional[str]:
     """Returns why a new password is not acceptable, or None if it is. Length and an avoid-the-obvious
     list matter far more than composition rules, so those are what is enforced."""
-    if len(password) < MIN_PASSWORD_LENGTH:
-        return f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
+    limit = max(MIN_PASSWORD_LENGTH, min_length or 0)
+    if len(password) < limit:
+        return f"Password must be at least {limit} characters."
     if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
         return f"Password must be at most {MAX_PASSWORD_BYTES} bytes long."
     lowered = password.strip().lower()

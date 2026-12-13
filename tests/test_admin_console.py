@@ -138,3 +138,95 @@ def test_bulk_actions_protect_the_last_administrator_and_yourself(client, db):
     assert db.get(User, v.id).is_active                                  # all or nothing
     assert client.post(f"{BASE}/admin/users/bulk", json={"ids": [v.id], "action": "delete"}, headers=h).status_code == 200
     assert client.post(f"{BASE}/admin/users/bulk", json={"ids": [v.id], "action": "nuke"}, headers=h).status_code == 422
+
+
+# --- security settings ------------------------------------------------------------------------------------------
+
+def put(client, h, **kw):
+    return client.put(f"{BASE}/admin/settings", json=kw, headers=h)
+
+
+def test_settings_are_validated_audited_and_admin_only(client, db):
+    h = admin_headers(client, db)
+    assert client.get(f"{BASE}/admin/settings", headers=h).json()["values"]["max_failed_logins"] == 5
+    assert put(client, h, max_failed_logins=2).status_code == 422
+    assert put(client, h, max_failed_logins="ten").status_code == 422
+    assert put(client, h, nonsense=1).status_code == 422
+    assert put(client, h, admin_ip_allowlist=["not-an-ip"]).status_code == 422
+    assert put(client, h, max_failed_logins=3, lockout_minutes=5).status_code == 200
+    assert client.get(f"{BASE}/admin/settings", headers=h).json()["values"]["lockout_minutes"] == 5
+    assert ("SETTINGS_CHANGED", "root@example.com", "SUCCESS") in actions(db)
+    make_user(db, "mgr@example.com", role="MANAGER", permissions=["admin.users_manage"])
+    assert put(client, bearer(client, "mgr@example.com"), max_failed_logins=4).status_code == 403
+    assert client.get(f"{BASE}/admin/settings", headers=bearer(client, "mgr@example.com")).status_code == 200
+
+
+def test_lockout_follows_the_settings(client, db):
+    h = admin_headers(client, db)
+    make_user(db, "gina@example.com", role="VIEWER")
+    assert put(client, h, max_failed_logins=3).status_code == 200
+    for _ in range(3):
+        assert login(client, "gina@example.com", "wrong-password-1").status_code == 401
+    assert login(client, "gina@example.com").status_code == 403           # locked after three, not five
+
+
+def test_minimum_length_setting_applies_to_new_passwords(client, db):
+    h = admin_headers(client, db)
+    assert put(client, h, password_min_length=16).status_code == 200
+    r = client.post(f"{BASE}/admin/users", headers=h, json={"email": "n@example.com", "full_name": "N",
+                                                           "password": "Twelve-chars-1", "role": "VIEWER"})
+    assert r.status_code == 400 and "16" in r.text
+    ok = client.post(f"{BASE}/admin/users", headers=h, json={"email": "n@example.com", "full_name": "N",
+                                                            "password": "A-sixteen-char-pass-9", "role": "VIEWER"})
+    assert ok.status_code == 201
+
+
+def test_password_history_blocks_reuse(client, db):
+    make_user(db, "hal@example.com", role="VIEWER")
+    h = bearer(client, "hal@example.com")
+    new = "Second-passphrase-Alpha-1"
+    assert client.post(f"{BASE}/auth/change-password", headers=h, json={"current_password": PASSWORD,
+                                                                        "new_password": PASSWORD}).status_code == 400
+    r = client.post(f"{BASE}/auth/change-password", headers=h, json={"current_password": PASSWORD, "new_password": new})
+    assert r.status_code == 200
+    h = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    back = client.post(f"{BASE}/auth/change-password", headers=h, json={"current_password": new, "new_password": PASSWORD})
+    assert back.status_code == 400 and "recently" in back.text           # the first password is remembered
+
+
+def test_an_expired_password_forces_a_change_at_login(client, db):
+    from datetime import datetime, timedelta, timezone
+    h = admin_headers(client, db)
+    u = make_user(db, "ivy@example.com", role="VIEWER", password_changed_at=datetime.now(timezone.utc) - timedelta(days=40))
+    assert login(client, "ivy@example.com").json()["user"]["must_change_password"] is False
+    assert put(client, h, password_expiry_days=30).status_code == 200
+    assert login(client, "ivy@example.com").json()["user"]["must_change_password"] is True
+    assert ("PASSWORD_EXPIRED", "ivy@example.com", "SUCCESS") in actions(db)
+
+
+def test_idle_sessions_end(client, db):
+    from datetime import datetime, timedelta, timezone
+    from backend.app.models.entities import UserSession
+    h = admin_headers(client, db)
+    t = bearer(client, "root@example.com")
+    assert put(client, h, session_idle_minutes=10).status_code == 200
+    assert client.get(f"{BASE}/auth/me", headers=t).status_code == 200
+    for s in db.query(UserSession).all():
+        s.last_seen = datetime.now(timezone.utc) - timedelta(minutes=30)
+    db.commit()
+    assert client.get(f"{BASE}/auth/me", headers=t).status_code == 401
+
+
+def test_admin_ip_allowlist_blocks_other_addresses_but_not_ordinary_pages(client, db, monkeypatch):
+    from backend.app.api import deps
+    from backend.app.api.endpoints import admin_security
+    h = admin_headers(client, db)
+    assert put(client, h, admin_ip_allowlist=["10.1.0.0/16"]).status_code == 400    # would lock the caller out
+    monkeypatch.setattr(deps.netutil, "client_ip", lambda request: "10.1.2.3")
+    monkeypatch.setattr(admin_security.netutil, "client_ip", lambda request: "10.1.2.3")
+    assert put(client, h, admin_ip_allowlist=["10.1.0.0/16"]).status_code == 200
+    assert client.get(f"{BASE}/admin/users", headers=h).status_code == 200
+    monkeypatch.setattr(deps.netutil, "client_ip", lambda request: "192.168.9.9")
+    assert client.get(f"{BASE}/admin/users", headers=h).status_code == 403
+    assert client.get(f"{BASE}/auth/me", headers=h).status_code == 200              # signing in and the dashboard still work
+    assert ("ADMIN_IP_DENIED", "root@example.com", "DENIED") in actions(db)

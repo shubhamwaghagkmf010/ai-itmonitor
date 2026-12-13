@@ -128,3 +128,11 @@ def set_setting(db: Session, key: str, value: Any, actor: Optional[str]) -> Any:
 def describe() -> list:
     return [{"key": k, "group": v["group"], "type": v["type"], "label": v["label"],
              "min": v.get("min"), "max": v.get("max"), "default": _default(v)} for k, v in SPECS.items()]
+
+
+def ip_allowed(allow: list, ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in ipaddress.ip_network(n, strict=False) for n in allow)

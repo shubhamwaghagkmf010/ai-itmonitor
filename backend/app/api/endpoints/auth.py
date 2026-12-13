@@ -16,8 +16,8 @@ from backend.app.services import sessions as session_service
 
 router = APIRouter()
 
-MAX_FAILED_LOGINS = 5
-LOCKOUT = timedelta(minutes=15)
+from backend.app.services.settings_store import get_setting
+from backend.app.services.password_policy import problem_for, apply_password, is_expired
 
 # Attempts, not failures: a burst of either kind from one address or against one account is refused
 # before any password is checked. Per-address stops one machine trying many accounts, per-account
@@ -106,8 +106,8 @@ def login(request: Request, db: Session = Depends(get_db), form_data: OAuth2Pass
     if not user or not password_ok:
         if user:
             user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
-            if user.failed_login_attempts >= MAX_FAILED_LOGINS:
-                user.locked_until = now + LOCKOUT
+            if user.failed_login_attempts >= get_setting(db, "max_failed_logins"):
+                user.locked_until = now + timedelta(minutes=get_setting(db, "lockout_minutes"))
             db.commit()
         log_auth_event(db, username, "LOGIN_FAILED", "FAILED", ip)
         raise HTTPException(
@@ -123,6 +123,9 @@ def login(request: Request, db: Session = Depends(get_db), form_data: OAuth2Pass
     user.failed_login_attempts = 0
     user.locked_until = None
     user.last_login = now
+    if not user.must_change_password and is_expired(db, user):
+        user.must_change_password = True  # the password is older than the allowed age: choose a new one now
+        log_auth_event(db, user.email, "PASSWORD_EXPIRED", "SUCCESS", ip)
     db.commit()
 
     token = session_service.issue_token(db, user, request)
@@ -153,13 +156,13 @@ def change_password(body: PasswordChange, request: Request, current_user: User =
         _password_change_limit.record(current_user.email.lower())
         log_auth_event(db, current_user.email, "PASSWORD_CHANGE_FAILED", "FAILED", ip)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
-    problem = check_password_policy(body.new_password, current_user.email)
+    problem = problem_for(db, body.new_password, current_user.email, user=current_user, check_history=True)
     if problem:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=problem)
     if verify_password(body.new_password, current_user.hashed_password):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The new password must be different from the current one")
 
-    current_user.hashed_password = get_password_hash(body.new_password)
+    apply_password(db, current_user, body.new_password)
     current_user.must_change_password = False
     # Every other session (including a thief's) ends; this one carries on with the fresh token below.
     current_user.token_version = (current_user.token_version or 0) + 1

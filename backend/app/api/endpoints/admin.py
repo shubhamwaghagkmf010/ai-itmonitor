@@ -13,6 +13,7 @@ from backend.app.models.entities import (
 from backend.app.api.deps import get_current_user, has_permission, require_permission, record_audit_event
 from backend.app.core.config import settings
 from backend.app.services.retention import purge_old_data
+from backend.app.services.password_policy import problem_for, apply_password
 
 router = APIRouter()
 
@@ -93,8 +94,8 @@ def _active_admins_other_than(db: Session, user_id: int) -> int:
     return db.query(User).filter(User.role == UserRole.ADMIN, User.is_active.is_(True), User.id != user_id).count()
 
 
-def _password_or_400(password: str, email: str) -> None:
-    problem = check_password_policy(password, email)
+def _password_or_400(db: Session, password: str, email: str, user: Optional[User] = None, history: bool = False) -> None:
+    problem = problem_for(db, password, email, user=user, check_history=history)
     if problem:
         raise HTTPException(status_code=400, detail=problem)
 
@@ -139,7 +140,7 @@ def create_user(
     email = str(payload.email).strip().lower()
     role_str = (payload.role or "OPERATOR").upper()
     _validate_role_and_permissions(role_str, payload.permissions, payload.widget_permissions)
-    _password_or_400(payload.password, email)
+    _password_or_400(db, payload.password, email)
 
     if db.query(User).filter(func.lower(User.email) == email).first():
         raise HTTPException(status_code=400, detail=f"User with email '{email}' already exists")
@@ -152,6 +153,7 @@ def create_user(
         email=email,
         full_name=payload.full_name.strip(),
         hashed_password=get_password_hash(payload.password),
+        password_changed_at=datetime.now(timezone.utc),
         role=role_str,
         is_active=True,
         # The administrator typed this password, so the person it is for must choose their own at first login.
@@ -234,8 +236,8 @@ def update_user(
         if not payload.is_active:
             target_user.token_version = (target_user.token_version or 0) + 1  # sign them out everywhere now
     if payload.password and payload.password.strip():
-        _password_or_400(payload.password, target_user.email)
-        target_user.hashed_password = get_password_hash(payload.password)
+        _password_or_400(db, payload.password, target_user.email, user=target_user, history=True)
+        apply_password(db, target_user, payload.password)
         target_user.must_change_password = True
         target_user.failed_login_attempts = 0
         target_user.locked_until = None
@@ -263,9 +265,9 @@ def reset_user_password(
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found")
     _check_may_touch(db, request, current_user, target_user, "PASSWORD_RESET_BY_ADMIN")
-    _password_or_400(payload.new_password, target_user.email)
+    _password_or_400(db, payload.new_password, target_user.email, user=target_user, history=True)
 
-    target_user.hashed_password = get_password_hash(payload.new_password)
+    apply_password(db, target_user, payload.new_password)
     target_user.failed_login_attempts = 0
     target_user.locked_until = None
     target_user.must_change_password = True

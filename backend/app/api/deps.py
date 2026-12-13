@@ -6,6 +6,7 @@ import jwt
 from sqlalchemy.orm import Session
 from backend.app.core.config import settings
 from backend.app.core.database import get_db
+from backend.app.core import netutil
 from backend.app.models.entities import User, UserRole, AuditLog, DEFAULT_PERMISSIONS
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login")
@@ -77,7 +78,17 @@ def has_permission(user: User, permission: str) -> bool:
 
 
 def require_permission(required_permission: str) -> Callable:
-    def permission_checker(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
+    def permission_checker(request: Request, current_user: User = Depends(get_current_user),
+                           db: Session = Depends(get_db)) -> User:
+        if required_permission.startswith("admin."):
+            from backend.app.services.settings_store import get_setting, ip_allowed
+            allow = get_setting(db, "admin_ip_allowlist")
+            ip = netutil.client_ip(request) or ""
+            if allow and not ip_allowed(allow, ip):
+                record_audit_event(db, actor_email=current_user.email, action="ADMIN_IP_DENIED", target=required_permission,
+                                   result="DENIED", ip_address=ip)
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                    detail="The admin console is not available from this address.")
         if getattr(current_user, "must_change_password", False):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Password change required before continuing")
         if not has_permission(current_user, required_permission):
