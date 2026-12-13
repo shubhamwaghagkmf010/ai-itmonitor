@@ -29,7 +29,7 @@ def _pg_bin():
 PG_BIN = _pg_bin()
 pytestmark = pytest.mark.skipif(PG_BIN is None, reason="PostgreSQL server programs (initdb) are not installed")
 
-HEAD = "d0e1f2a3b4c5"
+HEAD = "e6f7a8b9c0d1"
 LAST_OLD_REVISION = "a7b8c9d0e1f2"
 
 

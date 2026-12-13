@@ -2,7 +2,7 @@ import enum
 from datetime import datetime, timezone
 from sqlalchemy import (
     Column, Integer, String, Boolean, Float, DateTime, 
-    ForeignKey, Text, JSON, Enum
+    ForeignKey, Text, JSON, Enum, UniqueConstraint, false
 )
 from sqlalchemy.orm import relationship
 from backend.app.core.database import Base
@@ -104,6 +104,11 @@ class User(Base):
     failed_login_attempts = Column(Integer, default=0, nullable=False)
     locked_until = Column(DateTime(timezone=True), nullable=True)
     last_login = Column(DateTime(timezone=True), nullable=True)
+    # When the password was last set; drives password expiry. NULL = unknown (treated as "now" on first check).
+    password_changed_at = Column(DateTime(timezone=True), nullable=True)
+    # Two-factor sign-in (TOTP). The secret is only ever shown once, while it is being set up.
+    totp_secret = Column(String(64), nullable=True)
+    totp_enabled = Column(Boolean, default=False, nullable=False, server_default=false())
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=True)
 
@@ -150,6 +155,7 @@ class Machine(Base):
     commands = relationship("AgentCommand", back_populates="machine", cascade="all, delete-orphan")
     logs = relationship("LogEntry", back_populates="machine", cascade="all, delete-orphan")
     wol_requests = relationship("WOLRequest", back_populates="machine", cascade="all, delete-orphan")
+    group_memberships = relationship("MachineGroupMember", cascade="all, delete-orphan")
 
 class MachineMetric(Base):
     __tablename__ = "machine_metrics"
@@ -364,3 +370,85 @@ class Asset(Base):
     warranty_end = Column(String(40), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=True)
+
+
+
+# --- administration: sessions, settings, roles, machine groups -----------------------------------------------
+
+class UserSession(Base):
+    """One signed-in browser. The id is carried in the token (`sid`), so a session can be ended on its own."""
+    __tablename__ = "user_sessions"
+
+    id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    last_seen = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    ip_address = Column(String(50), nullable=True)
+    user_agent = Column(String(255), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_by = Column(String(255), nullable=True)
+
+
+class SystemSetting(Base):
+    __tablename__ = "system_settings"
+
+    key = Column(String(100), primary_key=True)
+    value = Column(JSON, nullable=True)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=True)
+    updated_by = Column(String(255), nullable=True)
+
+
+class PasswordHistory(Base):
+    __tablename__ = "password_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    hashed_password = Column(String(255), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class RoleDefinition(Base):
+    """A role created by an administrator. The built-in roles stay in code and cannot be edited."""
+    __tablename__ = "role_definitions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(50), unique=True, nullable=False, index=True)
+    description = Column(String(255), nullable=True)
+    permissions = Column(JSON, default=list, nullable=False)
+    widgets = Column(JSON, default=dict, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_by = Column(String(255), nullable=True)
+
+
+class MachineGroup(Base):
+    __tablename__ = "machine_groups"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), unique=True, nullable=False, index=True)
+    description = Column(String(255), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    members = relationship("MachineGroupMember", cascade="all, delete-orphan")
+    access = relationship("GroupAccess", cascade="all, delete-orphan")
+
+
+class MachineGroupMember(Base):
+    __tablename__ = "machine_group_members"
+
+    group_id = Column(Integer, ForeignKey("machine_groups.id", ondelete="CASCADE"), primary_key=True)
+    machine_id = Column(Integer, ForeignKey("machines.id", ondelete="CASCADE"), primary_key=True)
+
+
+class GroupAccess(Base):
+    """Lets a user (by email) or a role see the machines of a group, and says which actions are allowed."""
+    __tablename__ = "group_access"
+    __table_args__ = (UniqueConstraint("group_id", "subject_type", "subject", name="uq_group_access"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    group_id = Column(Integer, ForeignKey("machine_groups.id", ondelete="CASCADE"), nullable=False, index=True)
+    subject_type = Column(String(10), nullable=False)  # "user" or "role"
+    subject = Column(String(255), nullable=False)
+    can_wake = Column(Boolean, default=True, nullable=False)
+    can_kill = Column(Boolean, default=True, nullable=False)
+    can_remove = Column(Boolean, default=True, nullable=False)
