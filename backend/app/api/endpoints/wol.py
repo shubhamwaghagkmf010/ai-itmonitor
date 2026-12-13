@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from backend.app.core.database import get_db
 from backend.app.models.entities import Machine, WOLRequest, User
 from backend.app.api.deps import require_permission, record_audit_event
+from backend.app.services.settings_store import get_setting
 from backend.app.services.machine_access import machine_guard, accessible_machine_ids
 
 router = APIRouter()
@@ -209,8 +210,9 @@ def wake_machine(
     now = datetime.now(timezone.utc)
     if machine.last_wol_request:
         last_wol = machine.last_wol_request if machine.last_wol_request.tzinfo else machine.last_wol_request.replace(tzinfo=timezone.utc)
-        if (now - last_wol).total_seconds() < 4:
-            remaining = int(4 - (now - last_wol).total_seconds())
+        cooldown = max(4, get_setting(db, "wake_cooldown_seconds"))
+        if (now - last_wol).total_seconds() < cooldown:
+            remaining = int(cooldown - (now - last_wol).total_seconds()) + 1
             raise HTTPException(
                 status_code=429,
                 detail=f"Cooldown active for {machine.hostname}. Please wait {remaining}s."

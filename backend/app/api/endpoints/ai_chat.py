@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 from backend.app.core.database import get_db
 from backend.app.core.ratelimit import SlidingWindowLimiter
+from backend.app.api.feature_flags import ai_enabled_required
 from backend.app.api.deps import require_permission
 from backend.app.models.entities import User
 from backend.app.ai.chat_service import stream_ai_assistant
@@ -32,7 +33,7 @@ class ChatQueryRequest(BaseModel):
         return value
 
 
-@router.post("/chat")
+@router.post("/chat", dependencies=[Depends(ai_enabled_required)])
 def handle_chat_query(
     payload: ChatQueryRequest,
     db: Session = Depends(get_db),

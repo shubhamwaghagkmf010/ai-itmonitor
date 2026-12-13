@@ -16,6 +16,7 @@ from backend.app.core.csv_safe import csv_safe
 from backend.app.core.database import get_db
 from backend.app.models.entities import AuditLog, Machine, PasswordHistory, User, UserRole, UserSession
 from backend.app.services.alerts import compute_alerts
+from backend.app.core.config import settings as env_settings
 from backend.app.core import netutil
 from backend.app.services import sessions as session_service
 from backend.app.services import settings_store
@@ -229,3 +230,67 @@ def export_audit(request: Request, q: Optional[str] = Query(None, max_length=100
 def alerts(hours: int = Query(24, ge=1, le=168), db: Session = Depends(get_db),
            current_user: User = Depends(require_permission("admin.audit_view"))):
     return {"hours": hours, "alerts": compute_alerts(db, hours)}
+
+
+# --- overview -------------------------------------------------------------------------------------------------
+
+def _backup_status() -> dict:
+    folder = env_settings.BACKUP_DIR
+    if not folder:
+        return {"configured": False}
+    import os
+    try:
+        files = [os.path.join(folder, f) for f in os.listdir(folder)]
+        files = [f for f in files if os.path.isfile(f)]
+        if not files:
+            return {"configured": True, "found": False}
+        newest = max(files, key=os.path.getmtime)
+        age = datetime.now(timezone.utc).timestamp() - os.path.getmtime(newest)
+        return {"configured": True, "found": True, "name": os.path.basename(newest),
+                "size_mb": round(os.path.getsize(newest) / 1048576, 1), "age_hours": round(age / 3600, 1)}
+    except OSError:
+        return {"configured": True, "found": False, "error": "The backup folder cannot be read."}
+
+
+@router.get("/overview")
+def overview(db: Session = Depends(get_db), current_user: User = Depends(require_permission("admin.users_manage"))):
+    from collections import Counter
+    from backend.app.api.endpoints.agents import _latest_agent_version
+    from backend.app.models.entities import AgentCommand
+    from backend.app.services.settings_store import get_all, is_outdated
+    now = datetime.now(timezone.utc)
+    day_ago = now - timedelta(hours=24)
+
+    def aware(dt):
+        return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
+
+    users = db.query(User).all()
+    admins = [u for u in users if u.role == UserRole.ADMIN and u.is_active]
+    cfg = get_all(db)
+    logs = db.query(AuditLog).filter(AuditLog.timestamp >= day_ago).all()
+    levels = Counter(a["severity"] for a in compute_alerts(db, 24))
+    machines = db.query(Machine).all()
+    online = sum(1 for m in machines if m.last_heartbeat and (now - aware(m.last_heartbeat)).total_seconds() < 25)
+    versions = Counter(m.agent_version or "unknown" for m in machines)
+    removing = db.query(AgentCommand.machine_id).filter(
+        AgentCommand.command_type == "UNINSTALL_AGENT", AgentCommand.status.in_(("PENDING", "DISPATCHED"))).distinct().count()
+    sessions = session_service.active_sessions(db)
+    return {
+        "users": {"total": len(users), "active": sum(1 for u in users if u.is_active),
+                  "disabled": sum(1 for u in users if not u.is_active),
+                  "locked": sum(1 for u in users if u.locked_until and aware(u.locked_until) > now),
+                  "must_change_password": sum(1 for u in users if u.must_change_password),
+                  "with_2fa": sum(1 for u in users if u.totp_enabled),
+                  "admins": len(admins), "admins_without_2fa": sum(1 for u in admins if not u.totp_enabled)},
+        "sessions": {"active": len(sessions), "people": len({s.user_id for s in sessions})},
+        "security": {"failed_logins_24h": sum(1 for l in logs if l.action in ("LOGIN_FAILED", "LOGIN_2FA_FAILED")),
+                     "refused_24h": sum(1 for l in logs if l.result == "DENIED"),
+                     "alerts": {"high": levels["high"], "medium": levels["medium"], "low": levels["low"]}},
+        "fleet": {"machines": len(machines), "online": online, "offline": len(machines) - online,
+                  "removal_pending": removing,
+                  "outdated_agents": sum(1 for m in machines if is_outdated(m.agent_version, cfg["agent_min_version"])),
+                  "agent_versions": [{"version": v, "count": c} for v, c in sorted(versions.items(), reverse=True)]},
+        "system": {"retention_days": cfg["retention_days"], "agent_latest_version": _latest_agent_version(),
+                   "agent_min_version": cfg["agent_min_version"], "agent_auto_update": cfg["agent_auto_update"],
+                   "ai_enabled": cfg["ai_enabled"], "backup": _backup_status()},
+    }

@@ -19,6 +19,8 @@ from backend.app.core.config import settings
 from backend.app.core.security import secure_equals
 from backend.app.core.netutil import client_ip
 from backend.app.api.confirm import confirm_dangerous
+from backend.app.api.feature_flags import ai_enabled_required
+from backend.app.services.settings_store import get_setting, is_outdated
 from backend.app.services.machine_access import machine_guard, accessible_machine_ids, ensure_machine_access, is_restricted
 from backend.app.services.agent_commands import (
     CommandRejected, FINAL_STATUSES, MAX_OUTPUT_LENGTH, REENROLL_AFTER, REPORTABLE_STATUSES,
@@ -336,7 +338,9 @@ def ingest_metrics(payload: IngestMetricsPayload, db: Session = Depends(get_db),
 
     hint = settings.PUBLIC_HTTPS_BASE_URL
     response = {"status": "ingested", "machine_status": machine.status.value,
-                "pending_commands": cmds, "latest_agent_version": _latest_agent_version(),
+                "pending_commands": cmds,
+                # With self-update switched off in the admin console the agent is told nothing newer exists.
+                "latest_agent_version": _latest_agent_version() if get_setting(db, "agent_auto_update") else None,
                 "https_hint": hint, "https_hint_sig": agent_signing.sign_hint(hint) if hint else None}
     if issued:
         response["agent_token"] = issued
@@ -351,6 +355,7 @@ def get_machines(db: Session = Depends(get_db), current_user: User = Depends(req
     removing = {mid for (mid,) in db.query(AgentCommand.machine_id).filter(
         AgentCommand.command_type == UNINSTALL_AGENT, AgentCommand.status.in_(("PENDING", "DISPATCHED"))).all()}
     results = []
+    min_version = get_setting(db, "agent_min_version")
     now = datetime.now(timezone.utc)
     for m in machines:
         beat = m.last_heartbeat
@@ -368,6 +373,7 @@ def get_machines(db: Session = Depends(get_db), current_user: User = Depends(req
             "os_name": m.os_name,
             "architecture": m.architecture,
             "agent_version": m.agent_version,
+            "agent_outdated": is_outdated(m.agent_version, min_version),
             "status": curr_status,
             "removal_pending": m.id in removing,
             "last_heartbeat": m.last_heartbeat.isoformat() if m.last_heartbeat else None
@@ -561,7 +567,7 @@ _CRITICAL_PROCS = {
 _SEV_WEIGHT = {"high": 3, "medium": 2, "info": 1}
 
 
-@router.post("/machines/{machine_id}/app-analyze", dependencies=[Depends(machine_guard("view"))])
+@router.post("/machines/{machine_id}/app-analyze", dependencies=[Depends(machine_guard("view")), Depends(ai_enabled_required)])
 def app_analyze(machine_id: int, db: Session = Depends(get_db),
                 current_user: User = Depends(require_permission("incidents.analyze"))):
     """AI-assisted application root-cause analysis with guided, approve-then-apply
@@ -669,7 +675,7 @@ def app_analyze(machine_id: int, db: Session = Depends(get_db),
     }
 
 
-@router.post("/machines/{machine_id}/diagnose", dependencies=[Depends(machine_guard("view"))])
+@router.post("/machines/{machine_id}/diagnose", dependencies=[Depends(machine_guard("view")), Depends(ai_enabled_required)])
 def diagnose_slowness(machine_id: int, db: Session = Depends(get_db),
                       current_user: User = Depends(require_permission("incidents.analyze"))):
     """Explain WHY a node is slow/hanging even when the overview looks normal.
@@ -1226,10 +1232,10 @@ def download_agent(request: Request, os_name: str = Query("linux", alias="os"),
 
 
 @router.get("/version")
-def agent_latest_version():
+def agent_latest_version(db: Session = Depends(get_db)):
     """The current agent version the server is serving. Agents poll this as an
     hourly fallback; the same value also rides every /metrics heartbeat."""
-    return {"version": _latest_agent_version()}
+    return {"version": _latest_agent_version() if get_setting(db, "agent_auto_update") else None}
 
 
 @router.post("/push-update")

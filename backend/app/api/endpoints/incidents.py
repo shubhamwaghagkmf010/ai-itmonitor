@@ -9,6 +9,7 @@ from backend.app.core.database import get_db
 from backend.app.models.entities import (
     Incident, IncidentStatus, IncidentSeverity, MachineMetric, ProcessSnapshot, AIAnalysis, User, Machine
 )
+from backend.app.api.feature_flags import ai_enabled_required
 from backend.app.services.machine_access import ensure_machine_access, accessible_machine_ids, machine_guard
 from backend.app.api.deps import get_current_user, require_permission, record_audit_event
 from backend.app.ai.ollama_service import analyze_incident_with_ai, analyze_diagnostics_with_ai
@@ -57,7 +58,7 @@ def list_incidents(
     return results
 
 
-@router.post("/{incident_id}/analyze")
+@router.post("/{incident_id}/analyze", dependencies=[Depends(ai_enabled_required)])
 def trigger_ai_rca(
     incident_id: int, 
     request: Request,

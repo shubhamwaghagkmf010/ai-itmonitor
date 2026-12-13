@@ -33,14 +33,14 @@ SPECS: Dict[str, dict] = {
                              "label": "Ask for your password and a reason before removing a machine or killing a process"},
     # --- system ---
     "retention_days":       {"group": "system", "type": "int", "min": 1, "max": 3650,
-                             "default": lambda: env_settings.METRIC_RETENTION_DAYS or 30,
+                             "default": lambda: env_settings.METRIC_RETENTION_DAYS,
                              "label": "Keep telemetry for (days)"},
     "agent_auto_update":    {"group": "system", "type": "bool", "default": True,
                              "label": "Let agents update themselves"},
     "agent_min_version":    {"group": "system", "type": "version", "default": "",
-                             "label": "Oldest agent version allowed to report (blank = any)"},
+                             "label": "Flag agents older than this version (blank = off)"},
     "wake_cooldown_seconds": {"group": "system", "type": "int", "min": 0, "max": 3600, "default": 0,
-                              "label": "Minimum seconds between wake requests for one machine (0 = off)"},
+                              "label": "Wait this many seconds between wake requests for one machine (minimum 4)"},
     "ai_enabled":           {"group": "system", "type": "bool", "default": True,
                              "label": "AI assistant enabled"},
 }
@@ -136,3 +136,19 @@ def ip_allowed(allow: list, ip: str) -> bool:
     except ValueError:
         return False
     return any(addr in ipaddress.ip_network(n, strict=False) for n in allow)
+
+
+def version_tuple(v) -> Optional[tuple]:
+    """(1, 2, 3) for a plain x.y.z version; None for anything else (including suffixed legacy versions)."""
+    if not isinstance(v, str) or not _is_version(v.strip()):
+        return None
+    return tuple(int(p) for p in v.strip().split("."))
+
+
+def is_outdated(version, minimum: str) -> bool:
+    """True when `version` is below `minimum`. A version that cannot be read counts as outdated."""
+    if not minimum:
+        return False
+    need = version_tuple(minimum)
+    have = version_tuple(version)
+    return need is not None and (have is None or have < need)

@@ -611,3 +611,81 @@ def test_requiring_two_factor_for_administrators(client, db):
     assert "admin_no_2fa" in alert_types
     # and a required administrator cannot switch it off for themselves
     assert client.post(f"{BASE}/auth/2fa/disable", headers=h, json={"password": PASSWORD, "code": recovery[0]}).status_code == 400
+
+
+# --- system settings take effect -------------------------------------------------------------------------------------
+
+def test_retention_days_setting_is_what_the_cleanup_uses(client, db):
+    from datetime import datetime, timedelta, timezone
+    from backend.app.models.entities import MachineMetric
+    from backend.app.services import retention
+    h, office, lab, gid = setup_groups(client, db)
+    for days in (3, 20):
+        db.add(MachineMetric(machine_id=office.id, cpu_percent=1, ram_percent=1, ram_used_gb=1, ram_total_gb=8,
+                             disk_percent=1, disk_used_gb=1, disk_total_gb=100,
+                             timestamp=datetime.now(timezone.utc) - timedelta(days=days)))
+    db.commit()
+    assert put(client, h, retention_days=10).status_code == 200
+    assert client.get(f"{BASE}/admin/retention", headers=h).json() == {"retention_days": 10}
+    result = retention.purge_old_data(lambda: db)
+    assert result["retention_days"] == 10 and result["deleted"]["machine_metrics"] == 1
+
+
+def test_turning_off_agent_self_update_hides_the_new_version_from_agents(client, db):
+    h = admin_headers(client, db)
+    assert client.get(f"{BASE}/agents/version").json()["version"]
+    assert put(client, h, agent_auto_update=False).status_code == 200
+    assert client.get(f"{BASE}/agents/version").json()["version"] is None
+    assert put(client, h, agent_auto_update=True).status_code == 200
+    assert client.get(f"{BASE}/agents/version").json()["version"]
+
+
+def test_old_agents_are_flagged_when_a_minimum_version_is_set(client, db):
+    h, office, lab, gid = setup_groups(client, db)
+    office.agent_version, lab.agent_version = "1.2.2", "6.0.0-production-wol"
+    db.commit()
+    assert put(client, h, agent_min_version="1.2.0").status_code == 200
+    flags = {m["hostname"]: m["agent_outdated"] for m in client.get(f"{BASE}/agents/machines", headers=h).json()}
+    assert flags == {"OFFICE-1": False, "LAB-1": True}                       # an unreadable version counts as old
+    assert client.get(f"{BASE}/admin/overview", headers=h).json()["fleet"]["outdated_agents"] == 1
+    assert put(client, h, agent_min_version="one.two").status_code == 422
+
+
+def test_the_ai_assistant_can_be_switched_off(client, db):
+    h = admin_headers(client, db)
+    assert put(client, h, ai_enabled=False).status_code == 200
+    r = client.post(f"{BASE}/ai/chat", headers=h, json={"query": "hello"})
+    assert r.status_code == 503 and "turned off" in r.text
+
+
+def test_a_longer_wake_cooldown_applies(client, db):
+    from datetime import datetime, timedelta, timezone
+    h, office, lab, gid = setup_groups(client, db)
+    office.last_wol_request = datetime.now(timezone.utc) - timedelta(seconds=30)
+    db.commit()
+    assert put(client, h, wake_cooldown_seconds=120).status_code == 200
+    r = client.post(f"{BASE}/wol/wake/{office.id}", headers=h, json={})
+    assert r.status_code == 429 and "Cooldown" in r.text
+
+
+def test_overview_summarises_users_sessions_fleet_and_system(client, db, monkeypatch, tmp_path):
+    from backend.app.api.endpoints import admin_security
+    h, office, lab, gid = setup_groups(client, db)
+    from datetime import datetime, timedelta, timezone
+    lab.last_heartbeat = datetime.now(timezone.utc) - timedelta(hours=2)          # LAB-1 went quiet; OFFICE-1 just reported
+    db.commit()
+    make_user(db, "locked@example.com", role="VIEWER")
+    for _ in range(5):
+        login(client, "locked@example.com", "wrong-password-1")
+    (tmp_path / "db-2026-12-13.sql.gz").write_bytes(b"x" * 2048)
+    monkeypatch.setattr(admin_security.env_settings, "BACKUP_DIR", str(tmp_path))
+    o = client.get(f"{BASE}/admin/overview", headers=h).json()
+    assert o["users"]["total"] == 3 and o["users"]["locked"] == 1 and o["users"]["admins_without_2fa"] == 1
+    assert o["sessions"]["active"] >= 1 and o["fleet"]["machines"] == 2 and o["fleet"]["online"] == 1 and o["fleet"]["offline"] == 1
+    assert o["security"]["failed_logins_24h"] == 5
+    assert o["system"]["backup"]["found"] and o["system"]["backup"]["name"] == "db-2026-12-13.sql.gz"
+    assert "path" not in o["system"]["backup"]
+    monkeypatch.setattr(admin_security.env_settings, "BACKUP_DIR", "")
+    assert client.get(f"{BASE}/admin/overview", headers=h).json()["system"]["backup"] == {"configured": False}
+    make_user(db, "plain@example.com", role="VIEWER")
+    assert client.get(f"{BASE}/admin/overview", headers=bearer(client, "plain@example.com")).status_code == 403

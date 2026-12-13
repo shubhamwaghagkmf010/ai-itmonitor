@@ -79,6 +79,9 @@ class Settings(BaseSettings):
     # Delete metrics/logs older than this many days (0 disables cleanup).
     METRIC_RETENTION_DAYS: int = 30
 
+    # Folder that holds database backups. Only used to show the newest backup's age in the admin console.
+    BACKUP_DIR: str = ""
+
     # The HTTPS address agents should migrate to (server pushes this in every
     # heartbeat as a hint; an agent only switches after it verifies the address
     # actually works). Update this ONE value - via PUBLIC_HTTPS_BASE_URL in .env -

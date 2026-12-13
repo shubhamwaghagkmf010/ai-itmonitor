@@ -389,8 +389,9 @@ def get_audit_logs(
 
 
 @router.get("/retention")
-def get_retention(current_user: User = Depends(require_permission("admin.users_manage"))):
-    return {"retention_days": settings.METRIC_RETENTION_DAYS}
+def get_retention(db: Session = Depends(get_db), current_user: User = Depends(require_permission("admin.users_manage"))):
+    from backend.app.services.settings_store import get_setting
+    return {"retention_days": get_setting(db, "retention_days")}
 
 
 @router.post("/retention/run")

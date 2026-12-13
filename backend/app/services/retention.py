@@ -1,6 +1,7 @@
 from datetime import datetime, timezone, timedelta
 from backend.app.core.database import SessionLocal
 from backend.app.core.config import settings
+from backend.app.services.settings_store import get_setting
 from backend.app.models.entities import (
     AgentCommand, MachineMetric, NetworkMetric, ProcessSnapshot, ExtendedMetric, LogEntry,
 )
@@ -27,15 +28,14 @@ def purge_old_data(session_factory=None):
 
     Remote commands are cleaned up too once they are finished (completed, failed, expired, cancelled);
     ones still waiting or in flight are never deleted. The audit log is deliberately not touched."""
-    days = settings.METRIC_RETENTION_DAYS
-    if days and days > 0:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    else:
-        return {"skipped": True, "reason": "retention disabled"}
-
     db = (session_factory or SessionLocal)()
     deleted = {}
     try:
+        days = get_setting(db, "retention_days")  # set in the admin console; the environment value is the default
+        if days and days > 0:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        else:
+            return {"skipped": True, "reason": "retention disabled"}
         for model in (ProcessSnapshot, ExtendedMetric, NetworkMetric, MachineMetric, LogEntry):
             deleted[model.__tablename__] = _delete_in_batches(db, model, model.timestamp < cutoff)
         deleted[AgentCommand.__tablename__] = _delete_in_batches(
