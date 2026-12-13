@@ -230,3 +230,57 @@ def test_admin_ip_allowlist_blocks_other_addresses_but_not_ordinary_pages(client
     assert client.get(f"{BASE}/admin/users", headers=h).status_code == 403
     assert client.get(f"{BASE}/auth/me", headers=h).status_code == 200              # signing in and the dashboard still work
     assert ("ADMIN_IP_DENIED", "root@example.com", "DENIED") in actions(db)
+
+
+# --- roles ------------------------------------------------------------------------------------------------------
+
+def test_every_permission_is_explained_in_the_matrix():
+    from backend.app.api.endpoints.admin import ALL_PERMISSIONS
+    from backend.app.api.endpoints.admin_roles import PERMISSION_INFO
+    assert set(PERMISSION_INFO) == set(ALL_PERMISSIONS)
+
+
+def test_custom_roles_can_be_created_cloned_assigned_edited_and_deleted(client, db):
+    h = admin_headers(client, db)
+    data = client.get(f"{BASE}/admin/roles", headers=h).json()
+    assert [r["name"] for r in data["roles"]][:4] == ["ADMIN", "MANAGER", "OPERATOR", "VIEWER"]
+    assert all(r["builtin"] for r in data["roles"])
+    # created from a copy of VIEWER plus one extra permission
+    r = client.post(f"{BASE}/admin/roles", headers=h, json={"name": "helpdesk", "description": "Front desk",
+                                                            "clone_from": "VIEWER", "permissions": ["dashboard.view", "wol.view", "wol.execute"]})
+    assert r.status_code == 201 and r.json()["name"] == "HELPDESK"
+    assert client.post(f"{BASE}/admin/roles", headers=h, json={"name": "HELPDESK"}).status_code == 400
+    assert client.post(f"{BASE}/admin/roles", headers=h, json={"name": "ADMIN"}).status_code == 422
+    assert client.post(f"{BASE}/admin/roles", headers=h, json={"name": "x", "permissions": []}).status_code == 422
+    assert client.post(f"{BASE}/admin/roles", headers=h, json={"name": "BADPERM", "permissions": ["root.everything"]}).status_code == 422
+    # assign it to a user: they get its permissions and nothing more
+    r = client.post(f"{BASE}/admin/users", headers=h, json={"email": "desk@example.com", "full_name": "Desk",
+                                                           "password": "A-long-passphrase-4", "role": "HELPDESK"})
+    assert r.status_code == 201, r.text
+    uid = r.json()["user_id"]
+    db.expire_all()
+    u = db.get(User, uid)
+    assert u.role == "HELPDESK" and sorted(u.permissions) == ["dashboard.view", "wol.execute", "wol.view"]
+    u.must_change_password = False
+    db.commit()
+    th = bearer(client, "desk@example.com", "A-long-passphrase-4")
+    assert client.get(f"{BASE}/admin/users", headers=th).status_code == 403
+    # deleting a role that is in use is refused; editing it reaches the user at once and signs them in again
+    assert client.delete(f"{BASE}/admin/roles/HELPDESK", headers=h).status_code == 400
+    assert client.put(f"{BASE}/admin/roles/HELPDESK", headers=h, json={"permissions": ["dashboard.view"]}).json()["users_affected"] == 1
+    db.expire_all()
+    assert db.get(User, uid).permissions == ["dashboard.view"]
+    assert client.get(f"{BASE}/auth/me", headers=th).status_code == 401
+    assert client.put(f"{BASE}/admin/roles/VIEWER", headers=h, json={"permissions": []}).status_code == 400
+    assert client.patch(f"{BASE}/admin/users/{uid}", headers=h, json={"role": "VIEWER"}).status_code == 200
+    assert client.delete(f"{BASE}/admin/roles/HELPDESK", headers=h).status_code == 200
+    assert client.patch(f"{BASE}/admin/users/{uid}", headers=h, json={"role": "NOSUCHROLE"}).status_code == 422
+    assert {"ROLE_CREATED", "ROLE_UPDATED", "ROLE_DELETED"} <= {a[0] for a in actions(db)}
+
+
+def test_only_an_administrator_changes_roles(client, db):
+    admin_headers(client, db)
+    make_user(db, "mgr@example.com", role="MANAGER", permissions=["admin.users_manage"])
+    hm = bearer(client, "mgr@example.com")
+    assert client.get(f"{BASE}/admin/roles", headers=hm).status_code == 200
+    assert client.post(f"{BASE}/admin/roles", headers=hm, json={"name": "SNEAKY", "permissions": ["admin.users_manage"]}).status_code == 403

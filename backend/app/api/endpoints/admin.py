@@ -54,12 +54,28 @@ def _deny(db: Session, request: Request, actor: User, action: str, target: str, 
     raise HTTPException(status_code=code, detail=reason)
 
 
-def _effective_permissions(role: str, permissions: Optional[List[str]]) -> List[str]:
-    return list(permissions) if permissions else list(DEFAULT_PERMISSIONS.get(role, []))
+def _effective_permissions(role: str, permissions: Optional[List[str]], db: Optional[Session] = None) -> List[str]:
+    if permissions:
+        return list(permissions)
+    if role not in DEFAULT_PERMISSIONS and db is not None:
+        from backend.app.api.endpoints.admin_roles import role_defaults
+        return role_defaults(db, role)[0]
+    return list(DEFAULT_PERMISSIONS.get(role, []))
+
+
+def _role_widgets(db: Session, role: str) -> Dict[str, bool]:
+    if role in DEFAULT_WIDGETS:
+        return dict(DEFAULT_WIDGETS[role])
+    from backend.app.api.endpoints.admin_roles import role_defaults
+    return role_defaults(db, role)[1]
 
 
 def _validate_role_and_permissions(role: Optional[str], permissions: Optional[List[str]],
-                                   widgets: Optional[Dict[str, bool]]) -> None:
+                                   widgets: Optional[Dict[str, bool]], db: Optional[Session] = None) -> None:
+    if role is not None and role not in VALID_ROLES:
+        from backend.app.api.endpoints.admin_roles import role_exists
+        if db is not None and role_exists(db, role):
+            role = None
     if role is not None and role not in VALID_ROLES:
         raise HTTPException(status_code=422, detail=f"Unknown role '{role[:20]}'. Use one of: {', '.join(sorted(VALID_ROLES))}.")
     unknown = sorted(set(permissions or []) - ALL_PERMISSIONS)
@@ -139,15 +155,15 @@ def create_user(
 ):
     email = str(payload.email).strip().lower()
     role_str = (payload.role or "OPERATOR").upper()
-    _validate_role_and_permissions(role_str, payload.permissions, payload.widget_permissions)
+    _validate_role_and_permissions(role_str, payload.permissions, payload.widget_permissions, db)
     _password_or_400(db, payload.password, email)
 
     if db.query(User).filter(func.lower(User.email) == email).first():
         raise HTTPException(status_code=400, detail=f"User with email '{email}' already exists")
 
-    perms = _effective_permissions(role_str, payload.permissions)
+    perms = _effective_permissions(role_str, payload.permissions, db)
     _check_may_grant(db, request, current_user, email, role_str, perms)
-    widgets = payload.widget_permissions if payload.widget_permissions is not None else DEFAULT_WIDGETS.get(role_str, {})
+    widgets = payload.widget_permissions if payload.widget_permissions is not None else _role_widgets(db, role_str)
 
     new_user = User(
         email=email,
@@ -186,14 +202,14 @@ def update_user(
     _check_may_touch(db, request, current_user, target_user, action)
 
     new_role = payload.role.upper() if payload.role is not None else None
-    _validate_role_and_permissions(new_role, payload.permissions, payload.widget_permissions)
+    _validate_role_and_permissions(new_role, payload.permissions, payload.widget_permissions, db)
 
     role_after = new_role if new_role is not None else target_user.role
-    perms_before = _effective_permissions(target_user.role, target_user.permissions)
+    perms_before = _effective_permissions(target_user.role, target_user.permissions, db)
     if payload.permissions is not None:
-        perms_after = _effective_permissions(role_after, payload.permissions)
+        perms_after = _effective_permissions(role_after, payload.permissions, db)
     elif new_role is not None:
-        perms_after = _effective_permissions(new_role, None)  # a new role brings that role's default permissions
+        perms_after = _effective_permissions(new_role, None, db)  # a new role brings that role's default permissions
     else:
         perms_after = perms_before
     active_after = payload.is_active if payload.is_active is not None else bool(target_user.is_active)
@@ -224,7 +240,7 @@ def update_user(
         target_user.role = role_after
         target_user.permissions = perms_after
         if payload.widget_permissions is None:
-            target_user.widget_permissions = DEFAULT_WIDGETS.get(role_after, {})
+            target_user.widget_permissions = _role_widgets(db, role_after)
     if payload.permissions is not None and not role_changes:
         target_user.permissions = perms_after
     if perms_change:
