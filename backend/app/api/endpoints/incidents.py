@@ -9,6 +9,7 @@ from backend.app.core.database import get_db
 from backend.app.models.entities import (
     Incident, IncidentStatus, IncidentSeverity, MachineMetric, ProcessSnapshot, AIAnalysis, User, Machine
 )
+from backend.app.services.machine_access import ensure_machine_access, accessible_machine_ids, machine_guard
 from backend.app.api.deps import get_current_user, require_permission, record_audit_event
 from backend.app.ai.ollama_service import analyze_incident_with_ai, analyze_diagnostics_with_ai
 from backend.app.services.diagnostics import run_diagnostic_scan
@@ -29,6 +30,9 @@ def list_incidents(
     current_user: User = Depends(require_permission("incidents.view"))
 ):
     query = db.query(Incident)
+    visible = accessible_machine_ids(db, current_user, "view")
+    if visible is not None:
+        query = query.filter(Incident.machine_id.in_(visible or {0}))
     if machine_id:
         query = query.filter(Incident.machine_id == machine_id)
         
@@ -63,6 +67,7 @@ def trigger_ai_rca(
     inc = db.query(Incident).filter(Incident.id == incident_id).first()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
+    ensure_machine_access(db, current_user, inc.machine_id, "view", request)
 
     machine = inc.machine
     latest_metric = db.query(MachineMetric).filter(
@@ -133,6 +138,7 @@ def update_incident_status(
     inc = db.query(Incident).filter(Incident.id == incident_id).first()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
+    ensure_machine_access(db, current_user, inc.machine_id, "view", request)
 
     inc.status = payload.status
     if payload.resolution_notes:
@@ -169,6 +175,7 @@ def export_incident_report(
     inc = db.query(Incident).filter(Incident.id == incident_id).first()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
+    ensure_machine_access(db, current_user, inc.machine_id, "view", request)
     
     rca = db.query(AIAnalysis).filter(AIAnalysis.incident_id == inc.id).first()
     pdf_buffer = generate_incident_pdf(inc, rca)
@@ -199,7 +206,7 @@ _SEV_MAP = {
 _SEV_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 
-@router.post("/diagnostic-scan/{machine_id}")
+@router.post("/diagnostic-scan/{machine_id}", dependencies=[Depends(machine_guard("view"))])
 def diagnostic_scan(
     machine_id: int,
     request: Request,

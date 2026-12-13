@@ -18,6 +18,7 @@ from backend.app.api.deps import get_current_user, require_permission, record_au
 from backend.app.core.config import settings
 from backend.app.core.security import secure_equals
 from backend.app.core.netutil import client_ip
+from backend.app.services.machine_access import machine_guard, accessible_machine_ids, ensure_machine_access, is_restricted
 from backend.app.services.agent_commands import (
     CommandRejected, FINAL_STATUSES, MAX_OUTPUT_LENGTH, REENROLL_AFTER, REPORTABLE_STATUSES,
     effective_expiry, expire_stale_commands, expiry_for, hash_agent_token, new_agent_token, token_matches,
@@ -343,6 +344,9 @@ def ingest_metrics(payload: IngestMetricsPayload, db: Session = Depends(get_db),
 @router.get("/machines")
 def get_machines(db: Session = Depends(get_db), current_user: User = Depends(require_permission("telemetry.view"))):
     machines = db.query(Machine).all()
+    visible = accessible_machine_ids(db, current_user, "view")
+    if visible is not None:
+        machines = [m for m in machines if m.id in visible]
     removing = {mid for (mid,) in db.query(AgentCommand.machine_id).filter(
         AgentCommand.command_type == UNINSTALL_AGENT, AgentCommand.status.in_(("PENDING", "DISPATCHED"))).all()}
     results = []
@@ -369,7 +373,7 @@ def get_machines(db: Session = Depends(get_db), current_user: User = Depends(req
         })
     return results
 
-@router.get("/machines/{machine_id}/metrics")
+@router.get("/machines/{machine_id}/metrics", dependencies=[Depends(machine_guard("view"))])
 def get_metrics(machine_id: int, limit: int = 20, db: Session = Depends(get_db), current_user: User = Depends(require_permission("telemetry.view"))):
     metrics = db.query(MachineMetric).filter(
         MachineMetric.machine_id == machine_id
@@ -394,7 +398,7 @@ def get_metrics(machine_id: int, limit: int = 20, db: Session = Depends(get_db),
         rows[-1]["drives"] = machine.drives if (machine and machine.drives) else None
     return rows
 
-@router.get("/machines/{machine_id}/processes")
+@router.get("/machines/{machine_id}/processes", dependencies=[Depends(machine_guard("view"))])
 def get_processes(machine_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_permission("processes.view"))):
     procs = db.query(ProcessSnapshot).filter(
         ProcessSnapshot.machine_id == machine_id
@@ -441,7 +445,7 @@ def _app_display_name(raw: str) -> str:
     return base if base.isupper() else base.replace("_", " ").title()
 
 
-@router.get("/machines/{machine_id}/app-monitor")
+@router.get("/machines/{machine_id}/app-monitor", dependencies=[Depends(machine_guard("view"))])
 def app_monitor(machine_id: int, db: Session = Depends(get_db),
                 current_user: User = Depends(require_permission("processes.view"))):
     """Group the newest process snapshot by application and classify each as
@@ -556,7 +560,7 @@ _CRITICAL_PROCS = {
 _SEV_WEIGHT = {"high": 3, "medium": 2, "info": 1}
 
 
-@router.post("/machines/{machine_id}/app-analyze")
+@router.post("/machines/{machine_id}/app-analyze", dependencies=[Depends(machine_guard("view"))])
 def app_analyze(machine_id: int, db: Session = Depends(get_db),
                 current_user: User = Depends(require_permission("incidents.analyze"))):
     """AI-assisted application root-cause analysis with guided, approve-then-apply
@@ -664,7 +668,7 @@ def app_analyze(machine_id: int, db: Session = Depends(get_db),
     }
 
 
-@router.post("/machines/{machine_id}/diagnose")
+@router.post("/machines/{machine_id}/diagnose", dependencies=[Depends(machine_guard("view"))])
 def diagnose_slowness(machine_id: int, db: Session = Depends(get_db),
                       current_user: User = Depends(require_permission("incidents.analyze"))):
     """Explain WHY a node is slow/hanging even when the overview looks normal.
@@ -838,7 +842,7 @@ def _label(machine: Machine) -> str:
     return f"{machine.hostname} (#{machine.id})"
 
 
-@router.post("/machines/{machine_id}/kill-process")
+@router.post("/machines/{machine_id}/kill-process", dependencies=[Depends(machine_guard("kill"))])
 def kill_process(machine_id: int, request: Request, pid: int = Query(...), db: Session = Depends(get_db),
                  current_user: User = Depends(require_permission("processes.kill"))):
     machine = _machine_or_404(db, machine_id)
@@ -853,7 +857,7 @@ def kill_process(machine_id: int, request: Request, pid: int = Query(...), db: S
            {"command_id": cmd.id, "pid": pid})
     return {"status": "dispatched", "command_id": cmd.id, "message": f"Kill signal queued for PID {pid}"}
 
-@router.post("/machines/{machine_id}/remote-action")
+@router.post("/machines/{machine_id}/remote-action", dependencies=[Depends(machine_guard("kill"))])
 def send_remote_action(machine_id: int, payload: RemoteActionPayload, request: Request, db: Session = Depends(get_db),
                        current_user: User = Depends(require_permission("remote_ops.execute"))):
     machine = _machine_or_404(db, machine_id)
@@ -870,7 +874,7 @@ def send_remote_action(machine_id: int, payload: RemoteActionPayload, request: R
     _audit(db, request, current_user.email, "remote_action", _label(machine), "QUEUED", details)
     return {"status": "dispatched", "command_id": cmd.id}
 
-@router.get("/machines/{machine_id}/command-output/{command_id}")
+@router.get("/machines/{machine_id}/command-output/{command_id}", dependencies=[Depends(machine_guard("kill"))])
 def get_command_output(machine_id: int, command_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_permission("remote_ops.execute"))):
     expire_stale_commands(db, machine_id)
     db.commit()
@@ -882,7 +886,7 @@ def get_command_output(machine_id: int, command_id: int, db: Session = Depends(g
         raise HTTPException(status_code=404, detail="Command not found")
     return {"command_id": cmd.id, "status": cmd.status, "output": cmd.result_output or "Executing on remote host..."}
 
-@router.post("/machines/{machine_id}/commands/{command_id}/cancel")
+@router.post("/machines/{machine_id}/commands/{command_id}/cancel", dependencies=[Depends(machine_guard("kill"))])
 def cancel_command(machine_id: int, command_id: int, request: Request, db: Session = Depends(get_db),
                    current_user: User = Depends(require_permission("remote_ops.execute"))):
     """Withdraws a command the machine has not collected yet."""
@@ -935,7 +939,7 @@ def receive_command_result(payload: CommandResultPayload, request: Request, db: 
     return response
 
 
-@router.get("/machines/{machine_id}/extended")
+@router.get("/machines/{machine_id}/extended", dependencies=[Depends(machine_guard("view"))])
 def get_extended_metrics(machine_id: int, db: Session = Depends(get_db),
                          current_user: User = Depends(require_permission("telemetry.view"))):
     """Latest extended telemetry (services, containers, sensors, SMART, GPU) for a machine."""
@@ -957,7 +961,7 @@ def get_extended_metrics(machine_id: int, db: Session = Depends(get_db),
     }
 
 
-@router.get("/machines/{machine_id}/history")
+@router.get("/machines/{machine_id}/history", dependencies=[Depends(machine_guard("view"))])
 def get_metric_history(machine_id: int, hours: int = 24,
                        db: Session = Depends(get_db),
                        current_user: User = Depends(require_permission("telemetry.view"))):
@@ -1017,7 +1021,7 @@ def ingest_inventory(payload: InventoryPayload, db: Session = Depends(get_db),
     return response
 
 
-@router.get("/machines/{machine_id}/inventory")
+@router.get("/machines/{machine_id}/inventory", dependencies=[Depends(machine_guard("view"))])
 def get_inventory(machine_id: int, db: Session = Depends(get_db),
                   current_user: User = Depends(require_permission("telemetry.view"))):
     inv = db.query(MachineInventory).filter(MachineInventory.machine_id == machine_id).first()
@@ -1035,7 +1039,10 @@ def software_search(q: str, db: Session = Depends(get_db),
     if not ql:
         return []
     results = []
+    visible = accessible_machine_ids(db, current_user, "view")
     for inv in db.query(MachineInventory).all():
+        if visible is not None and inv.machine_id not in visible:
+            continue
         machine = db.query(Machine).filter(Machine.id == inv.machine_id).first()
         for pkg in (inv.software or []):
             if ql in (pkg.get("name", "") or "").lower():
@@ -1094,7 +1101,7 @@ def _latest_agent_version():
 class SetMacPayload(BaseModel):
     mac_address: str
 
-@router.post("/machines/{machine_id}/set-mac")
+@router.post("/machines/{machine_id}/set-mac", dependencies=[Depends(machine_guard("remove"))])
 def set_machine_mac(machine_id: int, payload: SetMacPayload, request: Request, db: Session = Depends(get_db),
                     current_user: User = Depends(require_permission("agents.manage"))):
     """Manually set/correct a machine's physical MAC address (for nodes an agent
@@ -1113,7 +1120,7 @@ def set_machine_mac(machine_id: int, payload: SetMacPayload, request: Request, d
     return {"status": "updated", "mac_address": mac}
 
 
-@router.delete("/machines/{machine_id}")
+@router.delete("/machines/{machine_id}", dependencies=[Depends(machine_guard("remove"))])
 def delete_machine(machine_id: int, request: Request, uninstall: bool = Query(True), db: Session = Depends(get_db),
                    current_user: User = Depends(require_permission("agents.manage"))):
     """Remove a monitored node.
@@ -1230,6 +1237,10 @@ def push_agent_update(request: Request, machine_id: Optional[int] = Query(None),
     """Tell agents to update to the latest version NOW, without waiting for their
     next version check. Queues an UPDATE_AGENT command (delivered on the next
     ~10s heartbeat). Pass machine_id to target one node, or omit for all."""
+    if machine_id is not None:
+        ensure_machine_access(db, current_user, machine_id, "remove", request)
+    elif is_restricted(db, current_user):
+        raise HTTPException(status_code=403, detail="Updating every agent is not available to a restricted account; pick a machine.")
     q = db.query(Machine)
     if machine_id is not None:
         q = q.filter(Machine.id == machine_id)

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from backend.app.core.database import get_db
 from backend.app.models.entities import Machine, WOLRequest, User
 from backend.app.api.deps import require_permission, record_audit_event
+from backend.app.services.machine_access import machine_guard, accessible_machine_ids
 
 router = APIRouter()
 
@@ -145,6 +146,9 @@ def list_wol_devices(
     current_user: User = Depends(require_permission("wol.view"))
 ):
     machines = db.query(Machine).order_by(Machine.hostname.asc()).all()
+    visible = accessible_machine_ids(db, current_user, "view")
+    if visible is not None:
+        machines = [m for m in machines if m.id in visible]
     results = []
     now = datetime.now(timezone.utc)
     
@@ -183,8 +187,8 @@ def list_wol_devices(
         })
     return results
 
-@router.post("/wake/{machine_id}")
-@router.post("/wake/{machine_id}/")
+@router.post("/wake/{machine_id}", dependencies=[Depends(machine_guard("wake"))])
+@router.post("/wake/{machine_id}/", dependencies=[Depends(machine_guard("wake"))])
 def wake_machine(
     machine_id: int,
     payload: WakeRequestPayload,
@@ -258,7 +262,7 @@ def wake_machine(
     }
 
 
-@router.get("/status/{machine_id}")
+@router.get("/status/{machine_id}", dependencies=[Depends(machine_guard("view"))])
 def wol_status(machine_id: int, db: Session = Depends(get_db),
                current_user: User = Depends(require_permission("wol.view"))):
     """Live boot status of a target: agent heartbeat, or ICMP ping, or an open TCP port.

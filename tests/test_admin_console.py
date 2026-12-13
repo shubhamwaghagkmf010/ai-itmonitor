@@ -284,3 +284,105 @@ def test_only_an_administrator_changes_roles(client, db):
     hm = bearer(client, "mgr@example.com")
     assert client.get(f"{BASE}/admin/roles", headers=hm).status_code == 200
     assert client.post(f"{BASE}/admin/roles", headers=hm, json={"name": "SNEAKY", "permissions": ["admin.users_manage"]}).status_code == 403
+
+
+# --- machine groups -----------------------------------------------------------------------------------------------
+
+def make_machine(db, name, mac=None):
+    from backend.app.models.entities import Machine
+    m = Machine(agent_id=f"agent-{name}", hostname=name, os_name="Windows 11", mac_address=mac)
+    db.add(m)
+    db.commit()
+    return m
+
+
+def setup_groups(client, db):
+    h = admin_headers(client, db)
+    office, lab = make_machine(db, "OFFICE-1", "AA:BB:CC:00:00:01"), make_machine(db, "LAB-1", "AA:BB:CC:00:00:02")
+    gid = client.post(f"{BASE}/admin/groups", headers=h, json={"name": "Office", "machine_ids": [office.id]}).json()["id"]
+    make_user(db, "op@example.com", role="OPERATOR", permissions=[
+        "dashboard.view", "telemetry.view", "processes.view", "processes.kill", "remote_ops.execute", "wol.view",
+        "wol.execute", "agents.manage", "incidents.view"])
+    return h, office, lab, gid
+
+
+def test_a_person_with_no_group_shared_with_them_sees_everything_as_before(client, db):
+    h, office, lab, gid = setup_groups(client, db)
+    ho = bearer(client, "op@example.com")
+    names = {m["hostname"] for m in client.get(f"{BASE}/agents/machines", headers=ho).json()}
+    assert names == {"OFFICE-1", "LAB-1"}
+
+
+def test_sharing_a_group_limits_what_a_person_sees_everywhere(client, db):
+    h, office, lab, gid = setup_groups(client, db)
+    r = client.put(f"{BASE}/admin/groups/{gid}/access", headers=h,
+                   json={"rules": [{"subject_type": "user", "subject": "OP@example.com"}]})
+    assert r.status_code == 200, r.text
+    ho = bearer(client, "op@example.com")
+    assert [m["hostname"] for m in client.get(f"{BASE}/agents/machines", headers=ho).json()] == ["OFFICE-1"]
+    assert [d["hostname"] for d in client.get(f"{BASE}/wol/devices", headers=ho).json()] == ["OFFICE-1"]
+    assert client.get(f"{BASE}/agents/machines/{office.id}/metrics", headers=ho).status_code == 200
+    assert client.get(f"{BASE}/agents/machines/{lab.id}/metrics", headers=ho).status_code == 403
+    assert client.get(f"{BASE}/agents/machines/{lab.id}/processes", headers=ho).status_code == 403
+    assert client.post(f"{BASE}/wol/wake/{lab.id}", headers=ho, json={}).status_code == 403
+    assert client.post(f"{BASE}/agents/machines/{lab.id}/kill-process?pid=999", headers=ho).status_code == 403
+    assert client.delete(f"{BASE}/agents/machines/{lab.id}", headers=ho).status_code == 403
+    assert client.post(f"{BASE}/agents/push-update", headers=ho).status_code == 403          # fleet-wide
+    assert ("MACHINE_ACCESS_DENIED", "op@example.com", "DENIED") in actions(db)
+    # an administrator still sees both
+    assert len(client.get(f"{BASE}/agents/machines", headers=h).json()) == 2
+
+
+def test_each_action_can_be_withheld_separately(client, db):
+    h, office, lab, gid = setup_groups(client, db)
+    client.put(f"{BASE}/admin/groups/{gid}/access", headers=h, json={"rules": [
+        {"subject_type": "role", "subject": "operator", "can_wake": True, "can_kill": False, "can_remove": False}]})
+    ho = bearer(client, "op@example.com")
+    assert client.get(f"{BASE}/agents/machines/{office.id}/metrics", headers=ho).status_code == 200
+    assert client.post(f"{BASE}/agents/machines/{office.id}/kill-process?pid=999", headers=ho).status_code == 403
+    assert client.delete(f"{BASE}/agents/machines/{office.id}", headers=ho).status_code == 403
+    assert client.post(f"{BASE}/wol/wake/{office.id}", headers=ho, json={}).status_code != 403
+    prev = client.get(f"{BASE}/admin/users/{db.query(User).filter_by(email='op@example.com').one().id}/machine-access", headers=h).json()
+    assert prev["restricted"] and prev["machines"] == [{"id": office.id, "hostname": "OFFICE-1", "wake": True, "kill": False, "remove": False}]
+
+
+def test_incidents_follow_machine_access(client, db):
+    from backend.app.models.entities import Incident, IncidentSeverity, IncidentStatus
+    h, office, lab, gid = setup_groups(client, db)
+    for m in (office, lab):
+        db.add(Incident(incident_code=f"INC-{m.id}", title="t", description="d", category="c", machine_id=m.id,
+                        severity=IncidentSeverity.HIGH, status=IncidentStatus.OPEN))
+    db.commit()
+    client.put(f"{BASE}/admin/groups/{gid}/access", headers=h, json={"rules": [{"subject_type": "user", "subject": "op@example.com"}]})
+    ho = bearer(client, "op@example.com")
+    assert [i["machine_hostname"] for i in client.get(f"{BASE}/incidents/", headers=ho).json()] == ["OFFICE-1"]
+    lab_inc = db.query(Incident).filter_by(machine_id=lab.id).one()
+    assert client.get(f"{BASE}/incidents/{lab_inc.id}/export-pdf", headers=ho).status_code == 403
+
+
+def test_group_management_rules(client, db):
+    h, office, lab, gid = setup_groups(client, db)
+    assert client.post(f"{BASE}/admin/groups", headers=h, json={"name": "office"}).status_code == 400
+    assert client.post(f"{BASE}/admin/groups", headers=h, json={"name": "Bad", "machine_ids": [9999]}).status_code == 422
+    assert client.put(f"{BASE}/admin/groups/{gid}/access", headers=h,
+                      json={"rules": [{"subject_type": "user", "subject": "ghost@example.com"}]}).status_code == 422
+    assert client.put(f"{BASE}/admin/groups/{gid}/access", headers=h,
+                      json={"rules": [{"subject_type": "role", "subject": "NOPE"}]}).status_code == 422
+    assert client.put(f"{BASE}/admin/groups/{gid}", headers=h, json={"machine_ids": [office.id, lab.id]}).status_code == 200
+    groups = client.get(f"{BASE}/admin/groups", headers=h).json()["groups"]
+    assert groups[0]["machine_ids"] == sorted([office.id, lab.id])
+    make_user(db, "mgr@example.com", role="MANAGER", permissions=["admin.users_manage"])
+    hm = bearer(client, "mgr@example.com")
+    assert client.get(f"{BASE}/admin/groups", headers=hm).status_code == 200
+    assert client.post(f"{BASE}/admin/groups", headers=hm, json={"name": "Mine"}).status_code == 403
+    assert client.delete(f"{BASE}/admin/groups/{gid}", headers=h).status_code == 200
+    assert client.get(f"{BASE}/admin/groups", headers=h).json()["groups"] == []
+    assert {"GROUP_CREATED", "GROUP_UPDATED", "GROUP_DELETED"} <= {a[0] for a in actions(db)}
+
+
+def test_deleting_a_machine_removes_it_from_its_groups(client, db):
+    from backend.app.models.entities import MachineGroupMember
+    h, office, lab, gid = setup_groups(client, db)
+    assert client.delete(f"{BASE}/agents/machines/{office.id}?uninstall=false", headers=h).status_code == 200
+    db.expire_all()
+    assert db.query(MachineGroupMember).count() == 0

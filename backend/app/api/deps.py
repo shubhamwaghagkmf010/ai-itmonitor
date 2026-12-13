@@ -78,12 +78,12 @@ def has_permission(user: User, permission: str) -> bool:
 
 
 def require_permission(required_permission: str) -> Callable:
-    def permission_checker(request: Request, current_user: User = Depends(get_current_user),
-                           db: Session = Depends(get_db)) -> User:
+    def permission_checker(current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                           request: Request = None) -> User:
         if required_permission.startswith("admin."):
             from backend.app.services.settings_store import get_setting, ip_allowed
             allow = get_setting(db, "admin_ip_allowlist")
-            ip = netutil.client_ip(request) or ""
+            ip = (netutil.client_ip(request) if request is not None else "") or ""
             if allow and not ip_allowed(allow, ip):
                 record_audit_event(db, actor_email=current_user.email, action="ADMIN_IP_DENIED", target=required_permission,
                                    result="DENIED", ip_address=ip)
