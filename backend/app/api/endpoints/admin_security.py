@@ -1,15 +1,21 @@
 """Administration beyond user records: sessions, forced logout, unlock, bulk actions, settings, alerts, overview."""
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal
+import csv
+import io
+from datetime import timedelta
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import require_permission
-from backend.app.api.endpoints.admin import _audit, _check_may_touch, _deny
+from backend.app.api.endpoints.admin import _audit, _check_may_touch, _deny, audit_query
+from backend.app.core.csv_safe import csv_safe
 from backend.app.core.database import get_db
-from backend.app.models.entities import PasswordHistory, User, UserRole, UserSession
+from backend.app.models.entities import AuditLog, Machine, PasswordHistory, User, UserRole, UserSession
+from backend.app.services.alerts import compute_alerts
 from backend.app.core import netutil
 from backend.app.services import sessions as session_service
 from backend.app.services import settings_store
@@ -169,3 +175,38 @@ def change_settings(changes: Dict[str, Any], request: Request, db: Session = Dep
     _audit(db, request, current_user, "SETTINGS_CHANGED", ", ".join(sorted(clean)),
            details={k: {"from": before[k], "to": v} for k, v in clean.items() if before[k] != v})
     return {"status": "success", "values": settings_store.get_all(db)}
+
+
+# --- audit export and alerts ----------------------------------------------------------------------------------
+
+@router.get("/audit-logs/actions")
+def audit_actions(db: Session = Depends(get_db), current_user: User = Depends(require_permission("admin.audit_view"))):
+    return sorted(a for (a,) in db.query(AuditLog.action).distinct().all() if a)
+
+
+@router.get("/audit-logs/export")
+def export_audit(request: Request, q: Optional[str] = Query(None, max_length=100),
+                 action: Optional[str] = Query(None, max_length=100), result: Optional[str] = Query(None, max_length=20),
+                 actor: Optional[str] = Query(None, max_length=255), date_from: Optional[str] = Query(None, max_length=10),
+                 date_to: Optional[str] = Query(None, max_length=10), db: Session = Depends(get_db),
+                 current_user: User = Depends(require_permission("admin.audit_view"))):
+    """The filtered log as a spreadsheet. Capped, and the export itself is recorded."""
+    rows = (audit_query(db, q, action, result, actor, date_from, date_to)
+            .order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).limit(50000).all())
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["time (UTC)", "actor", "action", "target", "result", "ip", "details"])
+    for r in rows:
+        w.writerow([csv_safe(v) for v in (r.timestamp.strftime("%Y-%m-%d %H:%M:%S") if r.timestamp else "", r.actor_email,
+                                           r.action, r.target or "", r.result, r.ip_address or "", str(r.details or {}))])
+    _audit(db, request, current_user, "AUDIT_EXPORTED", f"{len(rows)} rows",
+           details={"filters": {k: v for k, v in dict(q=q, action=action, result=result, actor=actor,
+                                                      date_from=date_from, date_to=date_to).items() if v}})
+    return Response(out.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="audit-log.csv"'})
+
+
+@router.get("/alerts")
+def alerts(hours: int = Query(24, ge=1, le=168), db: Session = Depends(get_db),
+           current_user: User = Depends(require_permission("admin.audit_view"))):
+    return {"hours": hours, "alerts": compute_alerts(db, hours)}

@@ -426,3 +426,73 @@ def test_repeated_wrong_confirmation_passwords_are_throttled(client, db):
     hd = {**h, "X-Confirm-Password": "wrong-password-1", "X-Action-Reason": "testing"}
     codes = [client.delete(f"{BASE}/agents/machines/{office.id}?uninstall=false", headers=hd).status_code for _ in range(7)]
     assert codes[:5] == [403] * 5 and codes[5:] == [429, 429]
+
+
+# --- audit filters, export and alerts ------------------------------------------------------------------------------
+
+def add_audit(db, actor, action, target="", result="SUCCESS", ip="10.0.0.1", minutes_ago=1):
+    from datetime import datetime, timedelta, timezone
+    from backend.app.models.entities import AuditLog
+    db.add(AuditLog(actor_email=actor, action=action, target=target, result=result, ip_address=ip,
+                    timestamp=datetime.now(timezone.utc) - timedelta(minutes=minutes_ago), details={}))
+    db.commit()
+
+
+def test_audit_log_filters(client, db):
+    h = admin_headers(client, db)
+    add_audit(db, "a@x.y", "LOGIN_FAILED", "a@x.y", "FAILED")
+    add_audit(db, "b@x.y", "machine.delete", "PC-9")
+    add_audit(db, "b@x.y", "process.kill", "PC-9", minutes_ago=60 * 24 * 10)
+    get = lambda **kw: client.get(f"{BASE}/admin/audit-logs", params=kw, headers=h).json()
+    assert {r["action"] for r in get(result="failed")} == {"LOGIN_FAILED"}
+    assert {r["actor"] for r in get(actor="B@x.y")} == {"b@x.y"}
+    assert {r["action"] for r in get(q="pc-9")} == {"machine.delete", "process.kill"}
+    assert {r["action"] for r in get(action="machine.delete")} == {"machine.delete"}
+    from datetime import date, timedelta
+    recent = (date.today() - timedelta(days=2)).isoformat()
+    assert "process.kill" not in {r["action"] for r in get(date_from=recent, q="pc-9")}
+    assert client.get(f"{BASE}/admin/audit-logs", params={"date_from": "yesterday"}, headers=h).status_code == 422
+    assert "machine.delete" in client.get(f"{BASE}/admin/audit-logs/actions", headers=h).json()
+
+
+def test_audit_export_is_a_safe_csv_and_is_itself_audited(client, db):
+    h = admin_headers(client, db)
+    add_audit(db, "evil@x.y", "machine.delete", "=cmd|' /C calc'!A0")
+    r = client.get(f"{BASE}/admin/audit-logs/export", params={"action": "machine.delete"}, headers=h)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    lines = r.text.strip().splitlines()
+    assert lines[0].startswith("time (UTC),actor,action") and len(lines) == 2
+    assert "'=cmd" in lines[1] and ",=cmd" not in lines[1]            # no cell can start a formula
+    assert ("AUDIT_EXPORTED", "root@example.com", "SUCCESS") in actions(db)
+    make_user(db, "plain@example.com", role="VIEWER")
+    assert client.get(f"{BASE}/admin/audit-logs/export", headers=bearer(client, "plain@example.com")).status_code == 403
+
+
+def test_alerts_flag_brute_force_new_admin_address_bulk_removal_and_refusals(client, db):
+    h = admin_headers(client, db)
+    for _ in range(12):
+        add_audit(db, "ghost@x.y", "LOGIN_FAILED", "ghost@x.y", "FAILED", ip="203.0.113.7")
+    for _ in range(6):
+        add_audit(db, "victim@x.y", "LOGIN_FAILED", "victim@x.y", "FAILED", ip="198.51.100.1")
+    add_audit(db, "root@example.com", "LOGIN_SUCCESS", "root@example.com", ip="10.0.0.5", minutes_ago=60 * 24 * 5)
+    add_audit(db, "root@example.com", "LOGIN_SUCCESS", "root@example.com", ip="203.0.113.99", minutes_ago=2)
+    for i in range(3):
+        add_audit(db, "mallory@x.y", "machine.delete", f"PC-{i}", minutes_ago=3 + i)
+    for _ in range(3):
+        add_audit(db, "nosy@x.y", "MACHINE_ACCESS_DENIED", "4", "DENIED")
+    add_audit(db, "root@example.com", "SETTINGS_CHANGED", "lockout_minutes")
+    got = {a["type"]: a for a in client.get(f"{BASE}/admin/alerts", headers=h).json()["alerts"]}
+    assert got["brute_force_ip"]["title"].startswith("12 failed sign-ins from 203.0.113.7")
+    assert "victim@x.y" in got["account_attack"]["title"]
+    new_ip = [a for a in client.get(f"{BASE}/admin/alerts", headers=h).json()["alerts"] if a["type"] == "admin_new_ip"]
+    assert any("203.0.113.99" in a["detail"] for a in new_ip)
+    assert got["bulk_removal"]["count"] == 3 and "mallory@x.y" in got["bulk_removal"]["title"]
+    assert got["access_denied"]["count"] == 3 and got["settings_changed"]["severity"] == "low"
+    sev = [a["severity"] for a in client.get(f"{BASE}/admin/alerts", headers=h).json()["alerts"]]
+    assert sev == sorted(sev, key=["high", "medium", "low"].index)   # most serious first
+
+
+def test_a_quiet_log_raises_no_alerts(client, db):
+    h = admin_headers(client, db)
+    add_audit(db, "ok@x.y", "LOGIN_FAILED", "ok@x.y", "FAILED")
+    assert client.get(f"{BASE}/admin/alerts", headers=h).json()["alerts"] == []

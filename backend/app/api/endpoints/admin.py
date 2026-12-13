@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from pydantic import BaseModel, EmailStr, Field
@@ -322,29 +322,67 @@ def delete_user(
     return {"status": "success", "message": f"User {email} deleted"}
 
 
+def _parse_day(value: Optional[str], end: bool = False) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        day = datetime.strptime(value[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Dates use the form YYYY-MM-DD.")
+    return day + timedelta(days=1) if end else day
+
+
+def audit_query(db: Session, q: Optional[str], action: Optional[str], result: Optional[str], actor: Optional[str],
+                date_from: Optional[str], date_to: Optional[str]):
+    query = db.query(AuditLog)
+    if q:
+        like = f"%{q.strip().lower()[:100]}%"
+        query = query.filter(func.lower(AuditLog.target).like(like) | func.lower(AuditLog.actor_email).like(like) |
+                             func.lower(AuditLog.action).like(like))
+    if action:
+        query = query.filter(AuditLog.action == action)
+    if result:
+        query = query.filter(AuditLog.result == result.upper())
+    if actor:
+        query = query.filter(func.lower(AuditLog.actor_email) == actor.strip().lower())
+    start, end = _parse_day(date_from), _parse_day(date_to, end=True)
+    if start:
+        query = query.filter(AuditLog.timestamp >= start)
+    if end:
+        query = query.filter(AuditLog.timestamp < end)
+    return query
+
+
+def _audit_row(l: AuditLog) -> dict:
+    return {
+        "id": l.id,
+        "timestamp": l.timestamp.strftime("%Y-%m-%d %H:%M:%S") if l.timestamp else "",
+        "actor": l.actor_email,
+        "action": l.action,
+        "target": l.target or "-",
+        "result": l.result,
+        "ip": l.ip_address or "-",
+        "details": l.details or {}
+    }
+
+
 @router.get("/audit-logs")
 @router.get("/audit-logs/")
 def get_audit_logs(
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0),
+    q: Optional[str] = Query(None, max_length=100),
+    action: Optional[str] = Query(None, max_length=100),
+    result: Optional[str] = Query(None, max_length=20),
+    actor: Optional[str] = Query(None, max_length=255),
+    date_from: Optional[str] = Query(None, max_length=10),
+    date_to: Optional[str] = Query(None, max_length=10),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("admin.audit_view"))
 ):
-    logs = (db.query(AuditLog).order_by(AuditLog.timestamp.desc(), AuditLog.id.desc())
-            .offset(offset).limit(limit).all())
-    return [
-        {
-            "id": l.id,
-            "timestamp": l.timestamp.strftime("%Y-%m-%d %H:%M:%S") if l.timestamp else "",
-            "actor": l.actor_email,
-            "action": l.action,
-            "target": l.target or "-",
-            "result": l.result,
-            "ip": l.ip_address or "-",
-            "details": l.details or {}
-        }
-        for l in logs
-    ]
+    logs = (audit_query(db, q, action, result, actor, date_from, date_to)
+            .order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).offset(offset).limit(limit).all())
+    return [_audit_row(l) for l in logs]
 
 
 @router.get("/retention")
