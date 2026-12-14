@@ -140,11 +140,16 @@ REM  find_python: sets PY to a working interpreter, or leaves it unset
 REM ============================================================
 :find_python
 set "PY="
-py -3 --version >nul 2>&1 && set "PY=py -3" && goto :eof
-python --version >nul 2>&1 && set "PY=python" && goto :eof
-python3 --version >nul 2>&1 && set "PY=python3" && goto :eof
+REM Only accept a machine-wide interpreter. The auto-start task runs as SYSTEM, which cannot see a
+REM Python installed for one user only (under C:\Users\...), so such an interpreter is skipped.
+for %%C in ("py -3" "python" "python3") do (
+  if not defined PY (
+    %%~C -c "import sys;sys.exit(1 if '\\users\\' in sys.executable.lower() else 0)" >nul 2>&1 && set "PY=%%~C"
+  )
+)
+if defined PY goto :eof
 if exist "%SystemRoot%\py.exe" ( "%SystemRoot%\py.exe" -3 --version >nul 2>&1 && set "PY=%SystemRoot%\py.exe -3" && goto :eof )
-for %%D in ("%ProgramFiles%\Python3*" "%ProgramFiles(x86)%\Python3*" "%LocalAppData%\Programs\Python\Python3*") do (
+for %%D in ("%ProgramFiles%\Python3*" "%ProgramFiles(x86)%\Python3*") do (
   if exist "%%~D\python.exe" set "PY=%%~D\python.exe"
 )
 goto :eof
