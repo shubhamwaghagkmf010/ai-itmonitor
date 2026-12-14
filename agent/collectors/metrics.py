@@ -236,25 +236,38 @@ def _run(cmd, timeout=6):
         return None
 
 
+MAX_SERVICES = 400  # one short row per service; the server keeps a single sample per machine
+
+
 def collect_services():
+    """Every service on the host (running and stopped) so the dashboard can offer a picker, with the
+    running ones counted separately. Items: name, display_name, status, start_type (when known)."""
     system = platform.system()
     try:
+        items = []
         if system == "Windows":
-            items = []
             for svc in psutil.win_service_iter():
                 try:
                     d = svc.as_dict()
-                    if d.get("status") == "running":
-                        items.append({"name": d.get("name"), "display_name": d.get("display_name")})
+                    items.append({"name": d.get("name"), "display_name": d.get("display_name"),
+                                  "status": d.get("status"), "start_type": d.get("start_type")})
                 except Exception:
                     continue
-            return {"running": len(items), "items": items[:50]}
-        out = _run(["systemctl", "list-units", "--type=service", "--state=running",
-                    "--no-legend", "--no-pager", "--plain"])
-        if out is None:
-            return None
-        items = [{"name": ln.split()[0]} for ln in out.splitlines() if ln.split()]
-        return {"running": len(items), "items": items[:50]}
+        else:
+            out = _run(["systemctl", "list-units", "--type=service", "--all",
+                        "--no-legend", "--no-pager", "--plain"])
+            if out is None:
+                return None
+            for ln in out.splitlines():
+                parts = ln.split(None, 4)
+                if len(parts) < 4 or parts[1] == "not-found":
+                    continue
+                items.append({"name": parts[0], "display_name": parts[4] if len(parts) > 4 else None,
+                              "status": "running" if parts[3] == "running" else "stopped"})
+        running = sum(1 for x in items if x.get("status") == "running")
+        # running services first, then alphabetical, so a cap never hides the ones in use
+        items.sort(key=lambda x: (x.get("status") != "running", (x.get("name") or "").lower()))
+        return {"running": running, "total": len(items), "items": items[:MAX_SERVICES]}
     except Exception:
         return None
 

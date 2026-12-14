@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import AdminConsole from './admin/AdminConsole';
 import TwoFactorPanel from './admin/TwoFactorPanel';
+import ServicePicker from './ServicePicker';
 import { ConfirmHost } from './admin/confirm';
 import { makeApi } from './admin/api';
 import { 
@@ -1591,6 +1592,7 @@ export default function App() {
                 <button onClick={() => handleExecuteRemoteAction("SERVICE_RESTART", { command_str: serviceName })} disabled={isExecutingCmd || !serviceName.trim() || !hasPerm('remote_ops.execute')} className="bg-teal-600 hover:bg-teal-500 text-white px-3 py-2 rounded-lg text-xs font-semibold disabled:opacity-50">Restart</button>
                 <button onClick={() => handleExecuteRemoteAction("SERVICE_STATUS", { command_str: serviceName })} disabled={isExecutingCmd || !serviceName.trim() || !hasPerm('remote_ops.execute')} className="bg-slate-700 hover:bg-slate-600 text-white px-3 py-2 rounded-lg text-xs font-semibold disabled:opacity-50">Status</button>
               </div>
+              <ServicePicker services={extendedMetrics?.services} selected={serviceName} onPick={setServiceName} />
 
               {consoleOutput && (
                 <div className="bg-[#0b0f19] border border-[#1e293b] rounded-xl p-4 font-mono text-xs text-slate-200">
@@ -1624,7 +1626,7 @@ export default function App() {
               ) : (() => {
                 const em = extendedMetrics;
                 const _hq = (healthSearch || "").toLowerCase();
-                const svcItems = (em.services?.items || []).filter((x) => !_hq || (x.name || x.display_name || "").toLowerCase().includes(_hq));
+                const svcItems = (em.services?.items || []).filter((x) => !x.status || x.status === "running").filter((x) => !_hq || (x.name || x.display_name || "").toLowerCase().includes(_hq));
                 const ctnItems = (em.containers?.items || []).filter((x) => !_hq || ((x.name || "") + " " + (x.image || "")).toLowerCase().includes(_hq));
                 const hasServices = !!(em.services && (svcItems.length || em.services.running));
                 const hasContainers = !!(em.containers && ((em.containers.count ?? 0) || ctnItems.length));
